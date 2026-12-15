@@ -1,0 +1,5 @@
+{
+  "name": "Aria AI Assistant",
+  "description": "Dual-mode AI assistant with multi-tier LLM routing, Obsidian Markdown memory, task planning, and System Janitor policy engine.",
+  "requestFramePermissions": ["microphone"]
+}

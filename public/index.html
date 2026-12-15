@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Aria AI Assistant</title>
+  <meta name="description" content="Dual-mode AI assistant with multi-tier LLM routing, Obsidian Markdown memory, task planning, and System Janitor policy engine." />
+  <meta property="og:title" content="Aria AI Assistant" />
+  <meta property="og:description" content="Dual-mode AI assistant with multi-tier LLM routing, Obsidian Markdown memory, task planning, and System Janitor policy engine." />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Dynamic Island Voice & Mode Controller -->
+  <div id="dynamic-island-wrap" class="island-wrap">
+    <div id="dynamic-island" class="dynamic-island" role="region" aria-label="Aria Dynamic Island Voice Assistant">
+      <div class="island-compact" id="island-toggle-btn" title="Click or press Ctrl + Alt to activate voice">
+        <span class="island-dot" id="island-status-dot"></span>
+        <span class="island-brand">ARIA</span>
+        <div class="island-wave" id="island-wave" aria-hidden="true">
+          <span></span><span></span><span></span><span></span><span></span>
+        </div>
+        <span class="island-state-text" id="island-state-text">Ctrl + Alt to speak</span>
+        <button type="button" id="island-mode-chip" class="island-mode-chip" title="Toggle Cloud / Local engine">CLOUD</button>
+      </div>
+
+      <div class="island-expanded" id="island-expanded">
+        <div class="island-transcript-row">
+          <div class="island-transcript" id="island-transcript">Listening... say a command or "switch to local" / "switch to cloud"</div>
+        </div>
+        <form id="island-quick-form" class="island-quick-form">
+          <input
+            type="text"
+            id="island-quick-input"
+            placeholder="Voice transcript or type command (e.g. switch to local)..."
+            autocomplete="off"
+          />
+          <button type="submit" class="btn-island-send">Run</button>
+          <button type="button" id="island-tts-toggle" class="btn-island-ghost" title="Toggle spoken replies">🔊 TTS On</button>
+          <button type="button" id="island-close-btn" class="btn-island-ghost" title="Collapse Dynamic Island">✕</button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand-block">
+        <div class="brand-title">Aria AI Assistant</div>
+        <div class="brand-subtitle">Command Console · Obsidian Memory · System Janitor · Telegram Daemon</div>
+      </div>
+      <div class="topbar-controls">
+        <div class="engine-group" role="group" aria-label="Inference Engine">
+          <button type="button" class="engine-btn active" data-mode="CLOUD">☁️ Cloud</button>
+          <button type="button" class="engine-btn" data-mode="LOCAL">💻 Local</button>
+          <button type="button" class="engine-btn" data-mode="OPENROUTER">🌌 OpenRouter</button>
+          <button type="button" class="engine-btn" data-mode="GROQ">⚡ Groq</button>
+        </div>
+        <span id="workspace-status-pill" class="status-badge status-warn clickable-badge" title="Sign in with Google for Gmail & Calendar">Google: Sign In</span>
+        <span id="bridge-status-pill" class="status-badge status-warn clickable-badge" title="Click to connect your Windows PC">PC Bridge: Offline</span>
+        <span id="tg-status-pill" class="status-badge status-warn">Telegram: Checking...</span>
+      </div>
+    </header>
+
+    <nav class="tab-nav" role="tablist">
+      <button type="button" class="tab-btn active" data-tab="console">💬 Assistant Console</button>
+      <button type="button" class="tab-btn" data-tab="workspace">📧 Gmail &amp; Calendar</button>
+      <button type="button" class="tab-btn" data-tab="memory">🧠 Obsidian Memory</button>
+      <button type="button" class="tab-btn" data-tab="janitor">🧹 System Janitor</button>
+      <button type="button" class="tab-btn" data-tab="daemon">🤖 Telegram &amp; System</button>
+    </nav>
+
+    <main class="main-content">
+      <!-- TAB 1: CONSOLE -->
+      <section id="tab-console" class="tab-panel active">
+        <div class="console-layout">
+          <div class="chat-panel">
+            <div class="panel-header">
+              <span>Command &amp; Chat Stream</span>
+              <label class="autonomy-toggle">
+                <input type="checkbox" id="autonomy-mode-toggle" />
+                <span>Autonomy Planner Mode</span>
+              </label>
+            </div>
+            <div id="chat-feed" class="chat-feed"></div>
+            <form id="chat-form" class="chat-input-bar">
+              <button type="button" id="mic-inline-btn" class="btn-secondary" title="Voice input (Ctrl+Alt)">🎙️</button>
+              <input
+                type="text"
+                id="chat-input"
+                placeholder="Ask Aria anything, manage todos/reminders/notes, or say 'switch to local'..."
+                autocomplete="off"
+              />
+              <button type="submit" class="btn-primary">Send</button>
+            </form>
+          </div>
+
+          <aside class="side-panel">
+            <div class="card">
+              <h3>Quick Commands</h3>
+              <div class="quick-actions">
+                <button type="button" class="quick-cmd" data-cmd="take a screenshot">📸 Screenshot</button>
+                <button type="button" class="quick-cmd" data-cmd="list active windows">🪟 Open Windows</button>
+                <button type="button" class="quick-cmd" data-cmd="show my todos">📋 List Todos</button>
+                <button type="button" class="quick-cmd" data-cmd="show my reminders">⏰ List Reminders</button>
+                <button type="button" class="quick-cmd" data-cmd="sync obsidian">🌌 Vault Status</button>
+                <button type="button" class="quick-cmd" data-cmd="run janitor">🧹 Run Janitor</button>
+                <button type="button" class="quick-cmd" data-cmd="list projects">📁 List Projects</button>
+                <button type="button" class="quick-cmd" data-cmd="which model are you using?">🧠 Active Model</button>
+              </div>
+            </div>
+            <div class="card">
+              <h3>Voice Hotkey</h3>
+              <p class="muted-text">
+                Press <kbd>Ctrl</kbd> + <kbd>Alt</kbd> anywhere (or click the Dynamic Island at the top) to trigger live voice input.
+              </p>
+              <p class="muted-text">
+                Say <strong>"switch to local"</strong> or <strong>"switch to cloud"</strong> to change engines hands-free.
+              </p>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- TAB 2: GOOGLE WORKSPACE (GMAIL & CALENDAR) -->
+      <section id="tab-workspace" class="tab-panel">
+        <div id="workspace-loading" class="card workspace-connect-card">
+          <div class="skeleton-line"></div>
+          <div class="skeleton-line short"></div>
+        </div>
+
+        <div id="workspace-signed-out" class="card workspace-connect-card" style="display: none;">
+          <h3>📧 Connect Gmail &amp; Google Calendar</h3>
+          <p class="muted-text">
+            Sign in with Google to let Aria send Gmail messages, view your upcoming schedule, and add Google Calendar reminders with your explicit confirmation.
+          </p>
+          <p class="muted-text">
+            Services accessed: <strong>Gmail</strong> (send emails) and <strong>Google Calendar</strong> (view &amp; manage events).
+          </p>
+          <div id="workspace-auth-notice" class="auth-notice" style="display: none;"></div>
+          <button type="button" id="google-signin-btn" class="gsi-material-button">
+            <div class="gsi-material-button-state"></div>
+            <div class="gsi-material-button-content-wrapper">
+              <div class="gsi-material-button-icon">
+                <svg version="1.1" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" style="display: block;">
+                  <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"></path>
+                  <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"></path>
+                  <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"></path>
+                  <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"></path>
+                  <path fill="none" d="M0 0h48v48H0z"></path>
+                </svg>
+              </div>
+              <span class="gsi-material-button-contents">Sign in with Google</span>
+            </div>
+          </button>
+        </div>
+
+        <div id="workspace-signed-in" style="display: none;">
+          <div class="card workspace-account-bar">
+            <div>
+              <strong>Connected Account:</strong> <span id="workspace-user-email">—</span>
+              <span class="muted-text" style="margin-left: 8px;">(Active for Console, Voice &amp; Telegram commands)</span>
+            </div>
+            <div class="btn-row">
+              <button type="button" id="cal-refresh-btn" class="btn-secondary">Refresh Calendar</button>
+              <button type="button" id="google-signout-btn" class="btn-danger">Sign Out</button>
+            </div>
+          </div>
+
+          <div class="memory-grid" style="margin-top: 16px;">
+            <div class="card">
+              <h3>✉️ Send Gmail Message</h3>
+              <form id="gmail-send-form" class="stack-form">
+                <input type="text" id="gmail-to" placeholder="Recipient email (e.g. friend@gmail.com)" required />
+                <input type="text" id="gmail-subject" placeholder="Subject" required />
+                <textarea id="gmail-body" rows="4" placeholder="Write your message..." required></textarea>
+                <button type="submit" class="btn-primary">Review &amp; Send Gmail</button>
+              </form>
+              <div id="gmail-feedback" class="muted-text"></div>
+            </div>
+
+            <div class="card">
+              <h3>📅 Add Google Calendar Reminder</h3>
+              <form id="calendar-add-form" class="stack-form">
+                <input type="text" id="cal-title" placeholder="Reminder / event title (e.g. Project Demo)" required />
+                <input type="datetime-local" id="cal-start" required />
+                <input type="text" id="cal-desc" placeholder="Notes / details (optional)" />
+                <button type="submit" class="btn-primary">Review &amp; Add to Calendar</button>
+              </form>
+              <div id="cal-feedback" class="muted-text"></div>
+            </div>
+
+            <div class="card full-span">
+              <h3>🗓️ Upcoming Google Calendar Events</h3>
+              <div id="calendar-events-status" class="muted-text"></div>
+              <ul id="calendar-events-list" class="item-list"></ul>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: OBSIDIAN MEMORY -->
+      <section id="tab-memory" class="tab-panel">
+        <div class="memory-grid">
+          <div class="card">
+            <h3>📋 Todos (Todos.md)</h3>
+            <form id="todo-form" class="inline-form">
+              <input type="text" id="todo-input" placeholder="New todo task..." required />
+              <button type="submit" class="btn-primary">Add</button>
+            </form>
+            <ul id="todo-list" class="item-list"></ul>
+          </div>
+
+          <div class="card">
+            <h3>⏰ Reminders (Reminders.md)</h3>
+            <form id="reminder-form" class="inline-form">
+              <input type="text" id="reminder-input" placeholder="Reminder text..." required />
+              <input type="text" id="reminder-due" placeholder="When (optional)" class="input-sm" />
+              <button type="submit" class="btn-primary">Add</button>
+            </form>
+            <ul id="reminder-list" class="item-list"></ul>
+          </div>
+
+          <div class="card">
+            <h3>📝 Notes (Notes/*.md)</h3>
+            <form id="note-form" class="stack-form">
+              <input type="text" id="note-title" placeholder="Note title..." required />
+              <textarea id="note-content" rows="3" placeholder="Markdown content..." required></textarea>
+              <button type="submit" class="btn-primary">Save Note</button>
+            </form>
+            <ul id="notes-list" class="item-list"></ul>
+          </div>
+
+          <div class="card">
+            <h3>📄 Obsidian Markdown Preview</h3>
+            <div class="md-tabs">
+              <button type="button" class="md-tab active" data-md="todos">Todos.md</button>
+              <button type="button" class="md-tab" data-md="reminders">Reminders.md</button>
+              <button type="button" class="md-tab" data-md="profile">Profile.md</button>
+              <button type="button" class="md-tab" data-md="audit">Audit.md</button>
+            </div>
+            <pre id="markdown-preview" class="code-preview"></pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: SYSTEM JANITOR -->
+      <section id="tab-janitor" class="tab-panel">
+        <div class="card">
+          <h3>🧹 ARIA System Janitor &amp; Guardian Policy Engine</h3>
+          <p class="muted-text">
+            Plans disk cleanup tasks and validates every action against deterministic Blacklist &amp; Whitelist rules before execution.
+          </p>
+          <form id="janitor-form" class="inline-form">
+            <input
+              type="text"
+              id="janitor-goal"
+              value="Clean safe temp caches, Windows update staging, and NVIDIA caches"
+              placeholder="Enter maintenance goal..."
+            />
+            <label class="autonomy-toggle">
+              <input type="checkbox" id="janitor-dryrun" checked />
+              <span>Dry Run</span>
+            </label>
+            <button type="submit" class="btn-primary">Run Janitor Plan</button>
+          </form>
+          <div id="janitor-output" class="janitor-output"></div>
+        </div>
+      </section>
+
+      <!-- TAB 4: TELEGRAM & SYSTEM -->
+      <section id="tab-daemon" class="tab-panel">
+        <div class="memory-grid">
+          <div class="card">
+            <h3>🖥️ Windows PC Bridge (Desktop + Local 7B)</h3>
+            <p class="muted-text">
+              Run this zero-install bridge script on your Windows PC to unlock full desktop control (apps, windows, screenshots, volume, files, Janitor) and your local <code>qwen2.5:7b</code> Ollama model from both Telegram and Web Console.
+            </p>
+            <div id="bridge-detail" class="detail-list">Checking bridge...</div>
+            <div class="btn-row">
+              <a href="/api/bridge/download" download="pc-bridge.mjs" class="btn-primary btn-link">⬇️ Download pc-bridge.mjs</a>
+              <button type="button" id="bridge-refresh-btn" class="btn-secondary">Refresh Status</button>
+            </div>
+            <pre class="code-preview bridge-cmd-box">node pc-bridge.mjs</pre>
+          </div>
+
+          <div class="card">
+            <h3>🤖 Telegram Daemon Status</h3>
+            <div id="telegram-detail" class="detail-list">Loading...</div>
+            <div class="btn-row">
+              <button type="button" id="tg-refresh-btn" class="btn-secondary">Check Connection</button>
+              <button type="button" id="tg-restart-btn" class="btn-primary">Start / Restart Polling</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>⚙️ Configured LLM Providers</h3>
+            <div id="providers-detail" class="detail-list">Loading...</div>
+          </div>
+
+          <div class="card full-span">
+            <h3>📁 Project Registry</h3>
+            <div id="projects-detail" class="projects-grid"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Confirmation Modal for Mutating Google Workspace Operations -->
+  <div id="confirm-modal-backdrop" class="modal-backdrop" style="display: none;" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
+    <div class="modal-card">
+      <h3 id="confirm-modal-title">Confirm Action</h3>
+      <div id="confirm-modal-body" class="modal-body"></div>
+      <div class="modal-actions">
+        <button type="button" id="confirm-modal-cancel" class="btn-secondary">Cancel</button>
+        <button type="button" id="confirm-modal-ok" class="btn-primary">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
