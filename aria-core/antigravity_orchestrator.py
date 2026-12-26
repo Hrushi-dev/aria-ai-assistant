@@ -13,7 +13,7 @@ from telegram import Bot
 import memory_store
 from tool_executor import create_zip_archive
 
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parent / ".env")
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 ALLOWED_USER_ID = int(os.getenv("MY_TELEGRAM_USER_ID", "0"))
 bot = Bot(token=BOT_TOKEN) if BOT_TOKEN else None

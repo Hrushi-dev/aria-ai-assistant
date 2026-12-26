@@ -28,77 +28,190 @@ from rich.console import Console
 
 console = Console()
 
-# ─── SETTINGS ─────────────────────────────────────────────
+# ─── SETTINGS (matched to OpenUltron ultron_desktop.py) ────
+import collections
+import re
+
 SAMPLE_RATE    = 16000   # 16kHz — whisper's preferred sample rate
 CHANNELS       = 1       # mono audio — one mic, one channel
-RECORD_SECONDS = 5       # how long to record each time you speak
-MODEL_SIZE     = "small"  # tiny / base / small / medium
-                         # base = good balance of speed + accuracy for laptop mic
-                         # tiny = fastest but misses words more often
-                         # small = more accurate but slower
+CHUNK          = 1024    # ~64 ms per audio block
+SILENCE_SEC    = 0.9     # snappy pause stop (Ultron-style)
+STARTUP_SEC    = 5.0     # return early if speech never starts
+RECORD_SECONDS = 20      # safety ceiling (matches Ultron)
+MODEL_SIZE     = os.getenv("ARIA_WHISPER_MODEL", "base.en")
+_STT_HINTS     = (
+    "Aria, YouTube, Opera, Chrome, Brave, Telegram, Gmail, email, calendar, Google, calculator, "
+    "send mail, check my emails, open the first link, open that, open this, open a new tab, "
+    "scroll down, scroll up, close youtube, close that tab, screenshot of that, minimize everything, "
+    "download it, type in the search box, press enter, "
+    "first one, second one, third one, play, click, type, press enter, yes send it, cancel."
+)
+_STT_HOTWORDS  = os.getenv("ARIA_STT_HOTWORDS", "Aria YouTube Telegram Gmail Opera Google").strip() or None
+_HALLUCINATION = re.compile(
+    r"^\W*(thank you(?: very much)?|thanks for watching|you|bye|\.+|okay)\W*$", re.I
+)
 
 # ─── LOAD MODEL ONCE ──────────────────────────────────────
-# This runs when aria_ears.py is first imported.
-console.print("[dim yellow][ears]: loading whisper model...[/dim yellow]")
-# Switched to CPU since CUDA 12 dlls are missing in this environment
-model = WhisperModel(MODEL_SIZE, device="cpu", compute_type="int8")
-console.print("[dim green][ears]: whisper ready.[/dim green]")
+console.print(f"[dim yellow]\\[ears]: loading whisper '{MODEL_SIZE}' model...[/dim yellow]")
+try:
+    model = WhisperModel(MODEL_SIZE, device="cpu", compute_type="int8", local_files_only=True)
+except Exception:
+    try:
+        model = WhisperModel(MODEL_SIZE, device="cpu", compute_type="int8")
+    except Exception:
+        MODEL_SIZE = "base"
+        model = WhisperModel("base", device="cpu", compute_type="int8", local_files_only=True)
+console.print(f"[dim green]\\[ears]: whisper '{MODEL_SIZE}' ready.[/dim green]")
 
 
-# ─── RECORD FROM MIC ──────────────────────────────────────
+# ─── RECORD FROM MIC (ADAPTIVE NOISE FLOOR + PRE-BUFFER) ──
+def _rms_int16(data: bytes) -> float:
+    import struct
+
+    n = len(data) // 2
+    if n == 0:
+        return 0.0
+    shorts = struct.unpack(f"{n}h", data[: n * 2])
+    return (sum(s * s for s in shorts) / n) ** 0.5
+
+
 def record_audio() -> str:
     """
-    Records audio from the default microphone for RECORD_SECONDS.
-    Saves it to a temporary .wav file.
-    Returns the path to that temp file.
-
-    sounddevice.rec() starts recording immediately.
-    sounddevice.wait() blocks until recording is done.
-    The result is a 2D numpy array: shape = (samples, channels)
+    Records from the default mic using OpenUltron's recipe:
+      - 0.4 s pre-buffer so soft starts of words are never clipped
+      - adaptive noise floor (trigger > max(noise * 3, 500), stay > max(noise * 1.8, 250))
+      - stops ~0.9s after speech ends
+      - 0.25s silence tail appended so endings aren't misheard
     """
-    console.print(f"[bold red][ears]: listening for {RECORD_SECONDS} seconds...[/bold red]")
+    console.print("[bold red]\\[ears]: listening (OpenUltron adaptive STT)...[/bold red]")
 
-    # record audio — returns numpy array of shape (samples, channels)
-    audio_data = sd.rec(
-        int(RECORD_SECONDS * SAMPLE_RATE),  # total number of samples to record
+    chunks_per_sec = SAMPLE_RATE / CHUNK
+    silence_chunks = max(1, int(SILENCE_SEC * chunks_per_sec))
+    startup_chunks = max(1, int(STARTUP_SEC * chunks_per_sec))
+    max_chunks = max(1, int(RECORD_SECONDS * chunks_per_sec))
+
+    pre: collections.deque = collections.deque(maxlen=6)  # ~0.38s pre-buffer
+    frames: list[np.ndarray] = []
+    has_speech = False
+    silent_run = 0
+    noise = 300.0
+    seen = 0
+
+    with sd.RawInputStream(
         samplerate=SAMPLE_RATE,
         channels=CHANNELS,
-        dtype="float32"                      # 32-bit float — soundfile expects this
-    )
+        dtype="int16",
+        blocksize=CHUNK,
+    ) as stream:
+        for _ in range(max_chunks):
+            raw, _ = stream.read(CHUNK)
+            data = bytes(raw)
+            seen += 1
+            amp = _rms_int16(data)
+            arr = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
 
-    sd.wait()  # block here until recording finishes
-    console.print("[dim red][ears]: done recording.[/dim red]")
+            if not has_speech:
+                if amp > max(noise * 3.0, 500.0):
+                    has_speech = True
+                    frames.extend(pre)
+                    frames.append(arr)
+                    pre.clear()
+                    silent_run = 0
+                else:
+                    pre.append(arr)
+                    noise = noise * 0.98 + amp * 0.02
+                    if seen >= startup_chunks:
+                        console.print("[dim red]\\[ears]: no speech detected.[/dim red]")
+                        break
+            else:
+                frames.append(arr)
+                if amp < max(noise * 1.8, 250.0):
+                    silent_run += 1
+                    if silent_run >= silence_chunks:
+                        break
+                else:
+                    silent_run = 0
 
-    # save to a temp file so faster-whisper can read it
-    # delete=False means the file stays after we close it
+    console.print(f"[dim red]\\[ears]: captured {len(frames) / chunks_per_sec:.1f}s.[/dim red]")
+    if not has_speech or not frames:
+        return ""
+
+    audio_data = np.concatenate([*frames, np.zeros(SAMPLE_RATE // 4, np.float32)], axis=0)
     tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
-    sf.write(tmp.name, audio_data, SAMPLE_RATE)
-
-    return tmp.name  # return path like C:\Users\...\tmpXXXX.wav
+    tmp_path = tmp.name
+    tmp.close()
+    try:
+        sf.write(tmp_path, audio_data, SAMPLE_RATE)
+        return tmp_path
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        return ""
 
 
 # ─── TRANSCRIBE AUDIO ─────────────────────────────────────
-def transcribe(audio_path: str) -> str:
+def _safe_remove(path: str | None) -> None:
+    if path and os.path.exists(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def transcribe(audio_path: str, cleanup: bool = True) -> str:
     """
-    Takes a path to a .wav file.
-    Runs faster-whisper on it.
-    Returns the transcribed text as a string.
-
-    model.transcribe() returns:
-      - segments: an iterable of speech segments with .text
-      - info: metadata like language detected, duration
-
-    We join all segments together to get the full transcript.
+    Transcribes a WAV file using OpenUltron's exact Whisper settings:
+      - base.en, beam_size=5, vad_filter=True, 0.25s silence tail pad,
+        initial_prompt hints, hotwords, and hallucination filter.
     """
-    segments, info = model.transcribe(audio_path, language="en")
+    if not isinstance(audio_path, str) or not audio_path.strip():
+        return ""
+    path = audio_path.strip()
+    if not os.path.exists(path) or not os.path.isfile(path):
+        return ""
 
-    # segments is a generator — we iterate through it to get text chunks
-    transcript = " ".join(segment.text for segment in segments).strip()
+    try:
+        size = os.path.getsize(path)
+        if size < 44:
+            return ""
 
-    # clean up the temp file after transcription
-    os.remove(audio_path)
+        try:
+            audio, sr = sf.read(path, dtype="float32")
+            if sr <= 0 or len(audio) < int(sr * 0.1):
+                return ""
+            if audio.ndim > 1:
+                audio = audio.mean(axis=1)
+        except Exception:
+            return ""
 
-    return transcript
+        # Pad 0.25s silence so Whisper doesn't clip final words
+        audio = np.concatenate([audio, np.zeros(int(sr) // 4, np.float32)])
+
+        segments, _ = model.transcribe(
+            audio,
+            language="en",
+            beam_size=5,
+            vad_filter=True,
+            condition_on_previous_text=False,
+            initial_prompt=_STT_HINTS,
+            hotwords=_STT_HOTWORDS,
+        )
+
+        transcript = " ".join(seg.text for seg in segments).strip()
+        if not transcript or _HALLUCINATION.match(transcript):
+            return ""
+        return transcript
+
+    except Exception as e:
+        console.print(f"[bold yellow]\\[ears]: transcribe error — {e}[/bold yellow]")
+        return ""
+
+    finally:
+        if cleanup:
+            _safe_remove(path)
 
 
 # ─── MAIN LISTEN FUNCTION ─────────────────────────────────
@@ -112,6 +225,8 @@ def listen() -> str:
     audio_path = None
     try:
         audio_path = record_audio()
+        if not audio_path:
+            return ""
         text = transcribe(audio_path)  # transcribe() deletes the file on success
         audio_path = None              # mark as cleaned up
 

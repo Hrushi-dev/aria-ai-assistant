@@ -308,7 +308,7 @@ def add_message(user_id: int, role: str, message: str):
         logger.warning(f"[Obsidian Memory] Failed to append message to {note_file}: {e}")
 
 
-def get_recent_history(user_id: int, limit: int = 6) -> str:
+def get_recent_history(user_id: int, limit: int = 14) -> str:
     """Retrieve the recent conversation turns directly from today's Obsidian daily log."""
     today = datetime.now()
     date_str = today.strftime("%Y-%m-%d")

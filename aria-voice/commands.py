@@ -44,6 +44,267 @@ def open_website(link: str):
         console.print(f"[bold yellow][system]: couldn't open link — {e}[/bold yellow]")
 
 
+DASHBOARD_DIR = Path(r"D:\Project Aria\aria-dashboard")
+LATEST_SHOT_PATH = DASHBOARD_DIR / "latest_shot.png"
+LATEST_SHOT_META = DASHBOARD_DIR / "latest_shot.json"
+
+_SHOT_CALLBACK = None  # optional callable(meta: dict) registered by dashboard server
+
+
+def set_shot_callback(cb) -> None:
+    """Register an optional callback invoked with metadata whenever latest_shot updates."""
+    global _SHOT_CALLBACK
+    _SHOT_CALLBACK = cb
+
+
+def _atomic_write_bytes(dest: Path, data: bytes) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(dest.suffix + ".tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, dest)
+
+
+def _save_latest_shot(
+    png_bytes: bytes | None,
+    caption: str,
+    *,
+    telegram_sent: bool = False,
+    telegram_error: str = "",
+    on_shot_callback=None,
+) -> dict:
+    """Atomically write latest_shot.png (when provided) and latest_shot.json metadata."""
+    import json
+
+    if png_bytes is not None:
+        _atomic_write_bytes(LATEST_SHOT_PATH, png_bytes)
+    meta = {
+        "path": str(LATEST_SHOT_PATH),
+        "caption": str(caption or "")[:500],
+        "ts": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "epoch": time.time(),
+        "telegram_sent": bool(telegram_sent),
+        "telegram_error": str(telegram_error or "")[:200],
+    }
+    _atomic_write_bytes(
+        LATEST_SHOT_META,
+        json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8"),
+    )
+    cb = on_shot_callback or _SHOT_CALLBACK
+    if callable(cb):
+        try:
+            cb(dict(meta))
+        except Exception:
+            pass
+    return meta
+
+
+def _safe_tg_err(exc: Exception, token: str) -> str:
+    msg = f"{type(exc).__name__}"
+    if token and token in str(exc):
+        return msg
+    return msg
+
+
+def _upload_shot_to_telegram(
+    png_bytes: bytes,
+    caption: str,
+    *,
+    filename: str = "youtube.png",
+    on_shot_callback=None,
+) -> None:
+    """Persist png_bytes locally for the dashboard, then attempt Telegram sendPhoto safely."""
+    import io
+    import requests
+
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.getenv("MY_TELEGRAM_USER_ID", "").strip()
+    if not token or not chat_id:
+        _save_latest_shot(
+            png_bytes,
+            caption,
+            telegram_sent=False,
+            telegram_error="missing token/chat_id",
+            on_shot_callback=on_shot_callback,
+        )
+        console.print("[dim yellow]\\[shot]: saved locally (Telegram not configured).[/dim yellow]")
+        return
+
+    _save_latest_shot(
+        png_bytes,
+        caption,
+        telegram_sent=False,
+        telegram_error="sending",
+        on_shot_callback=on_shot_callback,
+    )
+
+    tg_sent = False
+    tg_error = ""
+    try:
+        resp = requests.post(
+            f"https://api.telegram.org/bot{token}/sendPhoto",
+            data={"chat_id": chat_id, "caption": caption[:1000]},
+            files={"photo": (filename, io.BytesIO(png_bytes), "image/png")},
+            timeout=15,
+        )
+        if 200 <= resp.status_code < 300:
+            tg_sent = True
+            console.print("[dim green]\\[telegram]: screenshot sent.[/dim green]")
+        elif resp.status_code == 401:
+            tg_error = "http 401 unauthorized (update token)"
+            console.print("[dim yellow]\\[telegram]: 401 unauthorized — saved locally only.[/dim yellow]")
+        else:
+            tg_error = f"http {resp.status_code}"
+            console.print(f"[dim yellow]\\[telegram]: {tg_error} — saved locally only.[/dim yellow]")
+    except Exception as exc:
+        tg_error = _safe_tg_err(exc, token)
+        console.print(f"[dim yellow]\\[telegram]: screenshot failed — {tg_error} (saved locally).[/dim yellow]")
+
+    _save_latest_shot(
+        None,
+        caption,
+        telegram_sent=tg_sent,
+        telegram_error=tg_error,
+        on_shot_callback=on_shot_callback,
+    )
+
+
+def _schedule_telegram_screenshot(
+    caption: str,
+    delay_s: float = 2.8,
+    on_shot_callback=None,
+    grab_fn=None,
+):
+    """Grab the screen after *delay_s*, ALWAYS save locally for the dashboard, then try Telegram.
+
+    Writes atomically to D:\\Project Aria\\aria-dashboard\\latest_shot.png and latest_shot.json.
+    Never crashes or leaks bot tokens if Telegram returns 401/expired or is unconfigured.
+    Returns the background Thread handle.
+    """
+    import io
+    import threading
+
+    def _worker() -> None:
+        if delay_s > 0:
+            time.sleep(delay_s)
+        try:
+            if grab_fn is not None:
+                img = grab_fn()
+            else:
+                from PIL import ImageGrab
+                img = ImageGrab.grab()
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            png_bytes = buf.getvalue()
+        except Exception as exc:
+            console.print(f"[dim yellow]\\[shot]: screen capture failed — {type(exc).__name__}[/dim yellow]")
+            return
+
+        _upload_shot_to_telegram(
+            png_bytes,
+            caption,
+            filename="youtube.png",
+            on_shot_callback=on_shot_callback,
+        )
+
+    t = threading.Thread(target=_worker, daemon=True, name="aria-tg-shot")
+    t.start()
+    return t
+
+
+def _publish_bridge_shot(res: dict, caption: str, filename: str = "tab.png") -> bool:
+    """Save a browser_bridge screenshot locally for the dashboard and send to Telegram in background."""
+    import threading
+
+    shot_path = res.get("screenshot") if isinstance(res, dict) else ""
+    if not shot_path:
+        return False
+    try:
+        p = Path(str(shot_path))
+        if not p.is_file():
+            return False
+        png_bytes = p.read_bytes()
+    except Exception as exc:
+        console.print(f"[dim yellow]\\[shot]: failed to read bridge screenshot — {type(exc).__name__}[/dim yellow]")
+        return False
+
+    # Write local dashboard snapshot synchronously so UI updates immediately
+    _save_latest_shot(png_bytes, caption, telegram_sent=False, telegram_error="sending")
+    threading.Thread(
+        target=_upload_shot_to_telegram,
+        args=(png_bytes, caption),
+        kwargs={"filename": filename},
+        daemon=True,
+        name="aria-bridge-shot",
+    ).start()
+    return True
+
+
+def _core_module(name: str):
+    import importlib
+    import sys
+
+    core_dir = str(Path(__file__).resolve().parent.parent / "aria-core")
+    if core_dir not in sys.path:
+        sys.path.insert(0, core_dir)
+    return importlib.import_module(name)
+
+
+def _desktop_control():
+    return _core_module("desktop_control")
+
+
+def _browser_bridge():
+    return _core_module("browser_bridge")
+
+
+def _run_bridge(label: str, fn) -> dict:
+    """Invoke a browser_bridge call safely and report honest failure notes without crashing."""
+    try:
+        res = fn(_browser_bridge())
+    except Exception as exc:
+        note = f"{label} unavailable — {type(exc).__name__}: {exc}"
+        console.print(f"[bold yellow]\\[browser]: {note}[/bold yellow]")
+        return {"ok": False, "note": note}
+    if not isinstance(res, dict):
+        return {"ok": bool(res), "note": ""}
+    if not res.get("ok"):
+        note = str(res.get("note") or f"{label} failed").strip()
+        console.print(f"[bold yellow]\\[browser]: {note}[/bold yellow]")
+    elif res.get("note"):
+        console.print(f"[dim green]\\[browser]: {res['note']}[/dim green]")
+    return res
+
+
+def focus_tab_or_app(hint: str) -> int | None:
+    """Switch to a browser tab matching *hint* (e.g. 'youtube') via desktop_control."""
+    return _desktop_control().focus_tab_or_app(hint)
+
+
+def scroll_active(direction: str = "down", amount: int = 6, app: str = "", tab_hint: str = "") -> str:
+    """Scroll the active (or tab_hint/named) window via desktop_control.scroll_active()."""
+    return _desktop_control().scroll_active(direction=direction, amount=amount, app=app, tab_hint=tab_hint)
+
+
+def click_ordinal_result(n: int, app: str = "", tab_hint: str = ""):
+    """Click the n-th (1-based) non-nav result hyperlink via desktop_control.click_ordinal_result()."""
+    return _desktop_control().click_ordinal_result(n=n, app=app, tab_hint=tab_hint)
+
+
+def minimize_all() -> str:
+    """Minimize all windows (Win+D) via desktop_control.minimize_all()."""
+    return _desktop_control().minimize_all()
+
+
+def close_tab_matching(hint: str) -> str:
+    """Switch to browser tab matching *hint* and close it (Ctrl+W) via desktop_control."""
+    return _desktop_control().close_tab_matching(hint)
+
+
+def close_other_tabs(keep_hint: str = "aria") -> str:
+    """Safely report other open tabs without blindly closing unsaved work."""
+    return _desktop_control().close_other_tabs(keep_hint=keep_hint)
+
+
 # ─── App paths: common install locations ──────────────────
 # Maps a short name → list of candidate exe paths (checked in order).
 # If none exist, falls back to MS-Store URI, then web URL.
@@ -315,27 +576,79 @@ def convert_to_pdf(source_path: str, dest_dir: str | None = None) -> str:
 #  MAIN EXECUTOR
 # ═══════════════════════════════════════════════════════════
 
+_ORDINAL_WORDS = {
+    "first": 1, "1st": 1, "one": 1,
+    "second": 2, "2nd": 2, "two": 2,
+    "third": 3, "3rd": 3, "three": 3,
+    "fourth": 4, "4th": 4, "four": 4,
+    "fifth": 5, "5th": 5, "five": 5,
+}
+
+
+def _parse_voice_click_target(raw) -> str | int:
+    s = str(raw if raw is not None else "").strip()
+    if s.isdigit():
+        return int(s)
+    low = re.sub(r"^(?:the\s+)", "", s.lower()).strip()
+    m = re.match(r"^(?:#)?(\d+)(?:st|nd|rd|th)?(?:\s+(?:link|result|video|vid|item|one|paper))?$", low, re.I)
+    if m:
+        return int(m.group(1))
+    first_tok = low.split()[0] if low else ""
+    if first_tok in _ORDINAL_WORDS and (len(low.split()) == 1 or any(w in low for w in ("link", "result", "video", "vid", "item", "one", "hit", "paper"))):
+        return _ORDINAL_WORDS[first_tok]
+    return s
+
+
+def _clean_for_speech(text: str, max_chars: int = 260) -> str:
+    s = re.sub(r"[`*#_]+", "", str(text or ""))
+    s = re.sub(r"[^\x20-\x7E\n]", "", s)
+    lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
+    out = ". ".join(lines[:4])
+    if len(out) > max_chars:
+        out = out[:max_chars].rsplit(" ", 1)[0] + "."
+    return out.strip()
+
+
 def execute_command(action: str, params: dict) -> bool:
+    """Backward-compatible wrapper returning True if an action ran."""
+    ok, _, _ = execute_command_with_feedback(action, params)
+    return ok
+
+
+def execute_command_with_feedback(action: str, params: dict) -> tuple[bool, str, dict | None]:
     """
     Receives (action, params) from Aria's brain and executes the
-    corresponding PC action. Returns True if something ran.
+    corresponding PC action. Returns (ran, spoken_feedback, pending_email).
     """
     if action not in ALLOWED_ACTIONS or action == "none":
-        return False
+        return False, "", None
+
+    spoken_feedback = ""
+    pending_email: dict | None = None
 
     if action in ["shutdown", "restart", "sleep"]:
         console.print(f"[bold red][system]: executing {action} in 5 seconds — Ctrl+C to cancel.[/bold red]")
 
-    # ── YOUTUBE ───────────────────────────────────────────
+    # ── YOUTUBE (via browser_bridge) ──────────────────────
     if action == "youtube_open":
-        open_website("https://youtube.com")
+        _run_bridge(
+            "youtube_open",
+            lambda bb: bb.open_url("https://youtube.com", new_tab=True, background=True, tab_hint="youtube"),
+        )
 
     elif action == "youtube_search":
-        open_website(f"https://www.youtube.com/search?q={quote(params.get('query', ''))}")
+        q = str(params.get("query", "")).strip()
+        res = _run_bridge("youtube_search", lambda bb: bb.search_youtube(q, background=True))
+        _publish_bridge_shot(res, f"YouTube results: {q or 'search'}", filename="youtube.png")
 
     elif action == "youtube_play":
         q = f"{params.get('query', '')} {params.get('artist', '')}".strip()
-        open_website(f"https://www.youtube.com/search?q={quote(q)}")
+        res = _run_bridge("youtube_play", lambda bb: bb.search_youtube(q, background=True))
+        _publish_bridge_shot(
+            res,
+            f"YouTube results for '{q}'. Reply which video to play, or say scroll down.",
+            filename="youtube.png",
+        )
 
     # ── SPOTIFY ───────────────────────────────────────────
     elif action == "spotify_open":
@@ -400,7 +713,95 @@ def execute_command(action: str, params: dict) -> bool:
 
     # ── OTHER WEBSITES ────────────────────────────────────
     elif action == "google_search":
-        open_website(f"https://www.google.com/search?q={quote(params.get('query', ''))}")
+        q = str(params.get("query", "")).strip()
+        res = _run_bridge("google_search", lambda bb: bb.search_google(q, background=True))
+        _publish_bridge_shot(res, f"Google results: {q or 'search'}", filename="google.png")
+        if not res.get("ok"):
+            spoken_feedback = _clean_for_speech(res.get("note") or "Google search didn't go through.")
+
+    # ── BROWSER / WINDOW CONTROL (via browser_bridge) ─────
+    elif action == "new_tab":
+        url = str(params.get("url") or "about:blank").strip() or "about:blank"
+        res = _run_bridge("new_tab", lambda bb: bb.new_tab(url=url, background=True))
+        if not res.get("ok"):
+            spoken_feedback = _clean_for_speech(res.get("note") or "Couldn't open a new tab.")
+
+    elif action == "close_tab":
+        tab_hint = str(params.get("tab_hint") or params.get("target") or "").strip()
+        if tab_hint.lower() in {"that", "this", "it", "current", "the tab", "tab", "active"}:
+            tab_hint = ""
+        res = _run_bridge("close_tab", lambda bb: bb.close_tab(tab_hint))
+        if not res.get("ok"):
+            spoken_feedback = _clean_for_speech(res.get("note") or "Couldn't close that tab.")
+
+    elif action == "click_element":
+        raw_target = params.get("target")
+        if raw_target is None or raw_target == "":
+            raw_target = params.get("index") if params.get("index") is not None else params.get("text", "")
+        parsed_target = _parse_voice_click_target(raw_target)
+        tab_hint = str(params.get("tab_hint") or "").strip()
+        res = _run_bridge("click_element", lambda bb: bb.click_target(parsed_target, tab_hint=tab_hint))
+        if not res.get("ok"):
+            spoken_feedback = _clean_for_speech(res.get("note") or "I couldn't find that link or button.")
+        elif res.get("note"):
+            spoken_feedback = _clean_for_speech(res["note"], max_chars=120)
+
+    elif action == "scroll_page":
+        direction = str(params.get("direction") or "down").strip().lower()
+        tab_hint = str(params.get("tab_hint") or "").strip()
+        try:
+            pixels = int(params.get("pixels") or 750)
+        except (TypeError, ValueError):
+            pixels = 750
+        res = _run_bridge(
+            "scroll_page",
+            lambda bb: bb.scroll_tab(direction=direction, tab_hint=tab_hint, pixels=pixels, screenshot=True),
+        )
+        _publish_bridge_shot(res, f"Scrolled {direction}" + (f" ({tab_hint})" if tab_hint else ""), filename="tab.png")
+        if not res.get("ok"):
+            spoken_feedback = _clean_for_speech(res.get("note") or "Couldn't scroll that tab.")
+
+    elif action == "minimize_window":
+        target = str(params.get("target") or params.get("app") or "").strip()
+        res = _run_bridge("minimize_window", lambda bb: bb.minimize_target(target))
+        if not res.get("ok"):
+            spoken_feedback = _clean_for_speech(res.get("note") or "Couldn't minimize that window.")
+
+    elif action == "scan_buttons":
+        tab_hint = str(params.get("tab_hint") or "").strip()
+        res = _run_bridge("scan_buttons", lambda bb: bb.scan_elements(tab_hint=tab_hint))
+        elems = res.get("elements") if isinstance(res.get("elements"), list) else []
+        if res.get("ok") and elems:
+            preview = ", ".join(f"{e.get('id')}:{e.get('text', '')[:30]}" for e in elems[:10])
+            console.print(f"[dim green]\\[browser]: found {len(elems)} elements — {preview}[/dim green]")
+            top_names = ", ".join((e.get("text") or "").strip()[:24] for e in elems[:5] if e.get("text"))
+            spoken_feedback = f"I found {len(elems)} items. Top ones are {top_names}." if top_names else f"I found {len(elems)} items."
+        elif not res.get("ok"):
+            spoken_feedback = _clean_for_speech(res.get("note") or "Couldn't scan that tab.")
+
+    elif action == "screenshot_tab":
+        tab_hint = str(params.get("tab_hint") or "").strip()
+        annotate = bool(params.get("annotate", False))
+        res = _run_bridge("screenshot_tab", lambda bb: bb.capture_tab(tab_hint=tab_hint, annotate=annotate))
+        _publish_bridge_shot(res, f"Tab capture: {tab_hint or 'active'}", filename="tab.png")
+        if not res.get("ok"):
+            spoken_feedback = _clean_for_speech(res.get("note") or "Couldn't capture that tab.")
+
+    elif action == "download_file":
+        tab_hint = str(params.get("tab_hint") or "").strip()
+        target_hint = str(params.get("target_hint") or params.get("target") or "").strip()
+        res = _run_bridge("download_file", lambda bb: bb.download_current(tab_hint=tab_hint, target_hint=target_hint))
+        spoken_feedback = _clean_for_speech(res.get("note") or ("Downloaded." if res.get("ok") else "Couldn't download anything from this tab."))
+
+    elif action == "browser_type":
+        text = str(params.get("text") or "").strip()
+        field_hint = str(params.get("field") or params.get("field_hint") or "").strip()
+        submit = bool(params.get("submit", False))
+        tab_hint = str(params.get("tab_hint") or "").strip()
+        res = _run_bridge("browser_type", lambda bb: bb.type_in_page(text=text, field_hint=field_hint, submit=submit, tab_hint=tab_hint, screenshot=True))
+        if res.get("screenshot"):
+            _publish_bridge_shot(res, f"Typed: {text[:60]}", filename="tab.png")
+        spoken_feedback = _clean_for_speech(res.get("note") or ("Typed." if res.get("ok") else "Couldn't find that input box."))
 
     elif action == "netflix_open":
         open_website("https://netflix.com")
@@ -508,6 +909,57 @@ def execute_command(action: str, params: dict) -> bool:
         except Exception:
             console.print("[dim yellow][system]: nircmd.exe not found[/dim yellow]")
 
+    # ── GMAIL & CALENDAR (via google_workspace) ───────────
+    elif action == "send_email":
+        gw = _core_module("google_workspace")
+        to = str(params.get("to") or "").strip()
+        subject = str(params.get("subject") or "Message from Aria").strip()
+        body = str(params.get("body") or "").strip()
+        draft = gw.create_draft(to, subject, body)
+        if not draft.get("ok"):
+            spoken_feedback = _clean_for_speech(draft.get("note") or "Couldn't create that email draft.")
+        else:
+            typo_hint = draft.get("typo_hint", "")
+            preview_path = gw.render_draft_preview_html(to, subject, body, typo_hint=typo_hint)
+            shot_res = _run_bridge("open_draft_on_top", lambda bb: bb.open_draft_on_top(preview_path.as_uri()))
+            _publish_bridge_shot(shot_res, f"Gmail draft to {to} — {subject}", filename="email_draft.png")
+            pending_email = {
+                "draft_id": draft.get("draft_id", ""),
+                "to": to,
+                "subject": subject,
+                "body": body,
+            }
+            warn = f" Heads up, {_clean_for_speech(typo_hint)}" if typo_hint else ""
+            spoken_feedback = f"I drafted an email to {to} with subject {subject} and put it on screen.{warn} Say send it, or cancel."
+
+    elif action == "read_emails":
+        gw = _core_module("google_workspace")
+        out = gw.list_emails(params.get("query", ""))
+        console.print(f"[dim green][google]: {out}[/dim green]")
+        spoken_feedback = _clean_for_speech(out)
+
+    elif action == "list_calendar_events":
+        gw = _core_module("google_workspace")
+        try:
+            days = int(params.get("days") or 7)
+        except (TypeError, ValueError):
+            days = 7
+        out = gw.list_events(days=days)
+        console.print(f"[dim green][google]: {out}[/dim green]")
+        spoken_feedback = _clean_for_speech(out)
+
+    elif action == "create_calendar_event":
+        gw = _core_module("google_workspace")
+        out = gw.create_event(params.get("summary", ""), params.get("start", ""), params.get("end", ""), params.get("description", ""))
+        console.print(f"[dim green][google]: {out}[/dim green]")
+        spoken_feedback = _clean_for_speech(out)
+
+    elif action == "delete_calendar_event":
+        gw = _core_module("google_workspace")
+        out = gw.delete_event(params.get("event_id", ""))
+        console.print(f"[dim green][google]: {out}[/dim green]")
+        spoken_feedback = _clean_for_speech(out)
+
     # ── SYSTEM ────────────────────────────────────────────
     elif action == "screenshot":
         take_screenshot()
@@ -521,4 +973,4 @@ def execute_command(action: str, params: dict) -> bool:
     elif action == "sleep":
         os.system("rundll32.exe powrprof.dll,SetSuspendState 0,1,0")
 
-    return True
+    return True, spoken_feedback, pending_email

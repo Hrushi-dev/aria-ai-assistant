@@ -1,11 +1,12 @@
 import os
 import time
 import asyncio
+from pathlib import Path
 from dotenv import load_dotenv
 from llm_clients import GeminiClient, OpenRouterClient, OllamaClient, GroqClient, ClientResponse
 import memory_store
 
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parent / ".env")
 
 COOLDOWN_SECONDS = 300  # 5 minutes
 
@@ -47,7 +48,7 @@ async def generate(prompt: str, history: list = None, image_path: str = None, en
     """
     mode = engine_override
     if not mode:
-        mode = memory_store.get_fact("active_model_mode") or "API1"
+        mode = memory_store.get_fact("active_model_mode") or "LOCAL"
         
     mode = mode.upper()
     if mode == "CLOUD":
@@ -56,18 +57,19 @@ async def generate(prompt: str, history: list = None, image_path: str = None, en
         valid = ["API1", "API2", "GROQ", "OPENROUTER", "LOCAL"]
         engines_to_try = [eng for eng in valid if eng in mode]
         if not engines_to_try:
-            engines_to_try = ["API1"]
+            engines_to_try = ["LOCAL"]
 
     loop = asyncio.get_running_loop()
     engine = engines_to_try[0]
     
     if engine == "LOCAL":
         model_map = {
-            "quick": "qwen2.5:3b",
-            "nlp": "qwen2.5:7b",
-            "code": "qwen2.5-coder:7b"
+            "quick": "qwen2.5:3b-instruct",
+            "nlp": "qwen3:4b",
+            "code": "qwen2.5:7b",
+            "heavy": "gemma4:12b",
         }
-        client = OllamaClient(model_map.get(role, "qwen2.5:7b"))
+        client = OllamaClient(model_map.get(role, "qwen3:4b"))
     else:
         client = _get_engine_client(engine)
     

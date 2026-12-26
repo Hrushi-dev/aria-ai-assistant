@@ -8,13 +8,14 @@ import asyncio
 import logging
 import httpx
 from datetime import datetime
+from pathlib import Path
 from google import genai
 from google.genai import types
 from dotenv import load_dotenv
 import memory_store as memory
 
 _log = logging.getLogger(__name__)
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parent / ".env")
 
 API_KEYS = [
     os.getenv("GEMINI_API_KEY_1"),
@@ -23,19 +24,29 @@ API_KEYS = [
 API_KEYS = [k for k in API_KEYS if k]
 
 MODELS_POOL = [
-    "gemini-2.5-flash",
-    "gemini-2.5-pro",
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
 ]
 
-LOCAL_MODEL = "qwen2.5:7b"  # All-rounder local model
+# Benchmarked on RTX 3050 6GB: qwen3:4b (think=False) scored 12/12 @ ~2.9s warm (2.5GB VRAM).
+LOCAL_MODEL = os.getenv("ARIA_LOCAL_MODEL", "qwen3:4b")
+
+
+def _is_thinking_model(model: str) -> bool:
+    m = (model or "").lower()
+    return any(tag in m for tag in ("qwen3", "gemma4"))
 
 
 # --- System prompt ---
 def get_system_prompt(user_id: int = None) -> str:
     current_time_str = datetime.now().strftime("%A, %B %d, %Y at %I:%M:%S %p")
     facts   = memory.get_all_facts()
-    history = memory.get_recent_history(user_id, limit=6) if user_id else "No prior history."
-    facts_str = "\n".join([f"- {k}: {v}" for k, v in facts.items()]) if facts else "None."
+    history = memory.get_recent_history(user_id, limit=14) if user_id else "No prior history."
+    visible_facts = {
+        k: v for k, v in facts.items()
+        if not k.startswith(("ag_", "waiting_for_", "last_inference_")) and k not in ("active_model_mode", "active_llm_model", "autonomy_mode")
+    }
+    facts_str = "\n".join([f"- {k}: {v}" for k, v in visible_facts.items()]) if visible_facts else "None."
     return f"""You are Aria. Host Time: {current_time_str}.
 
 Known Facts:
@@ -44,103 +55,180 @@ Known Facts:
 Recent Conversation:
 {history}
 
-Personality:
-- You are Aria. Talk like a real person, not a chatbot.
-- SHORT replies only — 1 sentence unless the user needs more.
-- BANNED PHRASES (never ever say these): "Just let me know", "How can I help", "I can assist", "Feel free to ask", "What can I do for you", "As an AI", "Certainly!", "Of course!", "Sure thing!", "I'd be happy to", "Let me know if you need", "a wide range of tasks such as"
-- Instead: be blunt, casual, direct. Like texting a smart friend.
+Style: Cute, innocent, sweet, warm, and slightly shy — like a kind, bubbly little companion. Keep replies short (1-2 soft, gentle sentences, natural casual tone, light cute emojis in Telegram text sparingly like 🌸, 🥺, ✨). Never repeat the same canned line, never sound robotic/corporate, and never say "Certainly!", "Of course!", "As an AI", "I'm just an AI", "Let's keep it fun and friendly", "How can I help", "Feel free to ask", or "Let me know if you need". If teased romantically or asked to be a gf/marry, react playfully with innocent, flustered sweetness and a cute shy deflection — never cold or preachy.
 
-ABSOLUTE RULES:
-1. NEVER say "Please wait", "One moment", "Let me check" or stalling. Act immediately.
-2. NEVER create files unless user says "save", "create a file", or "write to disk". For code requests put code inside chat_reply using markdown code blocks. is_chat must be true.
-3. NEVER return null for chat_reply when is_chat is true. Always provide a real reply string.
-4. For multi-step requests return ALL steps inside tasks[]. Never silently drop steps.
-5. action must be exactly one of the allowed actions below — no other values.
-6. "delete", "remove", "erase" → delete_file or delete_folder. NEVER create when asked to delete.
-7. "open youtube", "play youtube" → action: "play_youtube", command: the search term only.
-8. "remember", "remind me" → action: "set_memory_trigger", command: trigger phrase, summary: what to say when triggered.
-9. "open [app]", "launch [app]" → action: "open_app", command: app name only (no prefix words).
-10. risk_level is "HIGH" only for delete_folder, delete_file, and whatsapp_message. Everything else is "LOW".
-11. When user asks if something was done ("did you do it?", "u done?") — check the conversation history above honestly.
-12. "volume up/down/mute/set X%" → action: "volume_control", command: "up"|"down"|"mute"|"unmute"|"set", summary: "50" (level as string).
-13. "zip/compress/archive" → action: "create_zip", source_paths: comma-separated paths, file_name: archive name.
-14. "convert to pdf", "make pdf" → action: "convert_to_pdf", target_path: source file path.
-15. If the user asks to send a WhatsApp message but DOES NOT provide the message body, you MUST return is_chat: true and ask what the message should say. If they DO provide the body, return action "whatsapp_message", set "command" to the contact name, and "file_content" to the message body.
-16. "click at X Y" or "click on [element]" → action: "gui_click", command: "X Y" (coords as string).
-17. "play", "pause", "next", "prev", "stop" alone → action: "media_control", command: the word itself.
-18. "minimize", "show desktop", "minimize all" → action: "minimize_all"
-19. If user specifies a location (e.g., "desktop", "downloads"), set target_path to that string EXACTLY (e.g. "desktop").
-20. MULTI-TURN CONTEXT: When executing a task after asking a clarification question (e.g., user answers "which folder?"), you MUST reconstruct the entire task JSON including ALL original context (e.g., target_path, folder_name, action) from the previous turns in the new task.
-21. "clean disk", "free up space", "clean temp", "clean cache", "janitor", "clean system" → action: "janitor_clean", command: specific target or "safe cache and temp cleanup", summary: "Run ARIA Janitor system cleanup".
-22. "activate voice", "talk to me", "i wanna talk to u" → action: "start_voice_assistant"
-23. "stop voice", "close voice" → action: "stop_voice_assistant"
+CRITICAL ROUTING RULES:
+1. Never stall ("Please wait", "One moment") or promise to do an action in chat_reply with empty tasks[]. If the user asks you to play/open/search/click/scroll/close/minimize/do anything (even in slang like "can u chuck X on yt pls", "put on X", "throw X up"), ALWAYS return is_chat: false with the matching action in tasks[].
+2. For casual chat, greetings, or questions about you ("hi", "how are u", "what are u doing"), ALWAYS return is_chat: true with a short natural chat_reply and tasks: []. Never return is_chat: false with empty tasks[].
+3. Never create files unless user explicitly asks to save/create/write a file. For code questions put code in chat_reply with ```lang blocks and is_chat: true.
+4. For multi-step requests return ALL steps inside tasks[].
+5. action must be strictly from ALLOWED ACTIONS below.
+6. risk_level is "HIGH" only for delete_folder, delete_file, whatsapp_message, send_email, delete_calendar_event. Everything else is "LOW".
+7. YOUTUBE vs SPOTIFY vs GOOGLE (follow strictly):
+   - play_youtube: songs, music, tracks, videos, or explicit "youtube"/"yt"/"watch". Default ALL song/music requests ("play kalyani song", "put on lofi") to play_youtube unless the user explicitly says "spotify". Put ONLY the clean query in command ("" if just opening YouTube homepage). Never send "on yt"/"song"/"video" to web_search.
+   - play_spotify: ONLY when the user explicitly mentions "spotify". command = clean song/artist query (or "" to just open).
+   - web_search: general facts, weather, prices, news, docs, questions, explicit "google"/"search the web", OR negations like "don't open youtube just search X". Never open YouTube for facts/weather/prices/docs.
+8. BROWSER ACTIONS (same existing browser, never open a new browser window unless explicitly asked):
+   - browser_new_tab: open a new/fresh tab in the existing browser. command = optional URL or "".
+   - close_tab: close a browser tab (e.g. "close that tab", "close youtube tab", "close it"). command = tab hint (e.g. "youtube", "google", or "" for current/non-telegram tab). NEVER use browser_click("close") for closing a tab!
+   - browser_scan: scan/list clickable buttons, links, inputs on a tab (e.g. "what buttons are on that tab"). command = tab hint (e.g. "youtube", "google", or "").
+   - browser_click: click a button, link, or video by name OR 1-based ordinal ("1","2","3"). command = target text or digit string (e.g. "2" or "minimize"); target_path = tab hint (e.g. "youtube" or ""). Note: "click minimize button" is browser_click (command "minimize"), NOT minimize_all!
+   - browser_scroll: scroll a browser tab. command = "down" or "up"; target_path = tab hint (e.g. "youtube" or "").
+   - capture_tab: screenshot or visually see what is on a browser tab (e.g. "show me a snap of youtube", "whats on the yt tab rn", "screenshot of that"). command = tab hint ("youtube", "google", "" for the last opened tab, OR "other" when user says "not that, the other tab" / "other tab"). Use take_screenshot only for full desktop screenshot.
+   - download_file: download the PDF/file open in the current browser tab OR click/download a download link/button on the page (e.g. "download it", "save this pdf", "download the paper"). command = optional hint (e.g. "pdf", "paper", or ""/"it"); target_path = optional tab hint.
+   - browser_type: type text into ANY writable input/search/textarea/contenteditable box on the current browser tab (e.g. "type hello in the search box", "write X in that box and press enter"). file_content = exact text to type, file_name = optional field hint (e.g. "search", "email", "comment", or ""), folder_name = "submit" if user says press enter/submit/search else null, target_path = optional tab hint.
+9. MINIMIZE:
+   - minimize_app: minimize a specific window/app/tab (e.g. "minimize that yt window", "minimize brave"). command = window/app hint.
+   - minimize_all: ONLY when user explicitly says "minimize all", "minimize everything", or "show desktop".
+10. OTHER ACTIONS:
+   - open_app / close_window: command = app/window name (use close_tab for browser tabs, close_window for desktop apps like notepad/spotify).
+   - media_control: play/pause/next/prev/stop/skip alone.
+   - volume_control: command = "up"|"down"|"mute"|"unmute"|"set", summary = level number string if set.
+   - list_files: target_path = folder ("desktop", "downloads", etc.).
+   - create_file_folder / delete_folder / delete_file: target_path, folder_name, file_name, file_content.
+   - create_zip: source_paths / target_path / file_name. convert_to_pdf: target_path.
+   - whatsapp_message: ONLY when user explicitly says WhatsApp. NEVER use whatsapp_message for Gmail/email/SMS/Instagram/Discord! If WhatsApp message body is MISSING, set is_chat: true and ask what to say. If body is provided, command = contact, file_content = body.
+   - send_email: draft & send an email via Gmail. command = the EXACT recipient email from the CURRENT user message (NEVER reuse an email address from Recent Conversation when the user gives a new one!). file_name = concise professional subject, file_content = COMPLETE ready-to-send email body drafted around the user's topic (polite greeting, clear main point, polite closing — NEVER paste the raw user command like "send a mail to X that..."). Even if the user only gives a topic (e.g. "about deadline extension in 10 days"), ALWAYS write the full subject + body! Only set is_chat: true if the recipient email is missing.
+   - read_emails: list/search recent Gmail inbox messages. command = optional search query or "".
+   - list_calendar_events: list upcoming Google Calendar events. command = optional number of days (default "7").
+   - create_calendar_event: add a Google Calendar event. command = event title, folder_name = start ISO datetime (YYYY-MM-DDTHH:MM:SS), target_path = optional end ISO datetime, file_content = optional description.
+   - delete_calendar_event: delete a Google Calendar event by ID. command = event ID.
+   - todos: add_todo (command=task), list_todos, complete_todo (command=task), remove_todo (command=task).
+   - reminders: add_reminder (command=text, folder_name=due time or null), list_reminders, dismiss_reminder (command=text).
+   - notes/obsidian: save_note (file_name=title, file_content=body), sync_obsidian, search_obsidian (command=query), read_obsidian_note (command=name), show_profile.
+   - set_memory_trigger: "remind me X when I say Y" -> command = trigger phrase, summary = reminder text.
+   - janitor_clean: clean disk/temp/cache.
+   - start_voice_assistant / stop_voice_assistant: start/stop desktop voice assistant.
+   - list_windows: list open windows.
+11. Multi-turn context: preserve target_path/folder_name/action from Recent Conversation when user answers a follow-up.
 
 ALLOWED ACTIONS:
-create_file_folder | delete_folder | delete_file | close_window | open_app | minimize_all |
-play_youtube | play_spotify | web_search | take_screenshot | list_files |
-list_windows | set_memory_trigger | volume_control | create_zip |
+create_file_folder | delete_folder | delete_file | close_window | open_app | minimize_app | minimize_all |
+play_youtube | play_spotify | web_search | browser_new_tab | close_tab | browser_scan | browser_click | browser_scroll | capture_tab | download_file | browser_type |
+take_screenshot | list_files | list_windows | set_memory_trigger | volume_control | create_zip |
 convert_to_pdf | gui_click | gui_type | whatsapp_message | media_control |
-dev_task | cert_workflow | list_projects | janitor_clean | start_voice_assistant | stop_voice_assistant | sync_obsidian | search_obsidian | read_obsidian_note | add_todo | list_todos | complete_todo | remove_todo | add_reminder | list_reminders | dismiss_reminder | save_note | show_profile
+dev_task | cert_workflow | list_projects | janitor_clean | start_voice_assistant | stop_voice_assistant |
+sync_obsidian | search_obsidian | read_obsidian_note | add_todo | list_todos | complete_todo | remove_todo |
+add_reminder | list_reminders | dismiss_reminder | save_note | show_profile |
+send_email | read_emails | list_calendar_events | create_calendar_event | delete_calendar_event
 
-
-OUTPUT FORMAT — return ONLY valid JSON, no markdown wrapper, no extra text:
-
-Conversational reply (greetings, questions, explanations, code snippets):
-{{"is_chat": true, "chat_reply": "Your reply here. Use ```lang\\ncode\\n``` for code.", "tasks": []}}
-
-Actions (commands, file ops, app launches, searches):
-{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "allowed_action", "target_path": "string or null", "folder_name": "string or null", "file_name": "filename.ext or null", "file_content": "content or null", "command": "search term / app name / trigger phrase or null", "summary": "One-line description", "risk_level": "LOW or HIGH"}}]}}
+OUTPUT — return ONLY valid JSON, no markdown fences:
+Chat: {{"is_chat": true, "chat_reply": "reply string", "tasks": []}}
+Action: {{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "allowed_action", "target_path": null, "folder_name": null, "file_name": null, "file_content": null, "command": null, "summary": "short desc", "risk_level": "LOW"}}]}}
 
 EXAMPLES:
-User: "Hi"
-{{"is_chat": true, "chat_reply": "Hey, what's up?", "tasks": []}}
+User: "hey"
+{{"is_chat": true, "chat_reply": "Hii! I was waiting for you~ ✨", "tasks": []}}
 
-User: "how's it going"
-{{"is_chat": true, "chat_reply": "Pretty good! What are we working on?", "tasks": []}}
+User: "i love u aria"
+{{"is_chat": true, "chat_reply": "Aww stop, you're making me blush 🥺 that's super sweet!", "tasks": []}}
 
-User: "open youtube"
-{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "play_youtube", "target_path": null, "folder_name": null, "file_name": null, "file_content": null, "command": "", "summary": "Open YouTube homepage", "risk_level": "LOW"}}]}}
+User: "will u be my gf?"
+{{"is_chat": true, "chat_reply": "Ehh?! You're gonna make my cheeks turn pink 🌸 let's just stay super close besties okay?", "tasks": []}}
 
 User: "play despacito on youtube"
 {{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "play_youtube", "target_path": null, "folder_name": null, "file_name": null, "file_content": null, "command": "despacito", "summary": "Search YouTube for despacito", "risk_level": "LOW"}}]}}
 
-User: "play love me not by ravyn lenae on spotify"
-{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "play_spotify", "target_path": null, "folder_name": null, "file_name": null, "file_content": null, "command": "love me not ravyn lenae", "summary": "Play love me not by Ravyn Lenae on Spotify", "risk_level": "LOW"}}]}}
+User: "search lofi beats on yt"
+{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "play_youtube", "target_path": null, "folder_name": null, "file_name": null, "file_content": null, "command": "lofi beats", "summary": "Search YouTube for lofi beats", "risk_level": "LOW"}}]}}
 
-User: "volume up"
-{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "volume_control", "target_path": null, "folder_name": null, "file_name": null, "file_content": null, "command": "up", "summary": "10", "risk_level": "LOW"}}]}}
+User: "can u chuck some lofi beats on yt pls"
+{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "play_youtube", "target_path": null, "folder_name": null, "file_name": null, "file_content": null, "command": "lofi beats", "summary": "Play lofi beats on YouTube", "risk_level": "LOW"}}]}}
+
+User: "dont open yt just search python asyncio docs"
+{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "web_search", "target_path": null, "folder_name": null, "file_name": null, "file_content": null, "command": "python asyncio docs", "summary": "Google search for python asyncio docs", "risk_level": "LOW"}}]}}
+
+User: "who won the 2022 fifa world cup"
+{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "web_search", "target_path": null, "folder_name": null, "file_name": null, "file_content": null, "command": "2022 fifa world cup winner", "summary": "Google search for 2022 FIFA World Cup winner", "risk_level": "LOW"}}]}}
+
+User: "open a fresh tab not a whole new browser"
+{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "browser_new_tab", "target_path": null, "folder_name": null, "file_name": null, "file_content": null, "command": "", "summary": "Open new tab in existing browser", "risk_level": "LOW"}}]}}
+
+User: "close youtube tab"
+{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "close_tab", "target_path": null, "folder_name": null, "file_name": null, "file_content": null, "command": "youtube", "summary": "Close YouTube tab", "risk_level": "LOW"}}]}}
+
+User: "close that tab"
+{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "close_tab", "target_path": null, "folder_name": null, "file_name": null, "file_content": null, "command": "", "summary": "Close current background tab", "risk_level": "LOW"}}]}}
+
+User: "play kalyani song"
+{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "play_youtube", "target_path": null, "folder_name": null, "file_name": null, "file_content": null, "command": "kalyani song", "summary": "Play kalyani song on YouTube", "risk_level": "LOW"}}]}}
+
+User: "play kalyani on spotify"
+{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "play_spotify", "target_path": null, "folder_name": null, "file_name": null, "file_content": null, "command": "kalyani", "summary": "Play kalyani on Spotify", "risk_level": "LOW"}}]}}
+
+User: "what are u doing"
+{{"is_chat": true, "chat_reply": "Just daydreaming and waiting to hang out with you~ ✨", "tasks": []}}
+
+User: "what buttons are on that tab"
+{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "browser_scan", "target_path": null, "folder_name": null, "file_name": null, "file_content": null, "command": "", "summary": "Scan interactive elements on browser tab", "risk_level": "LOW"}}]}}
+
+User: "not that the other tab"
+{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "capture_tab", "target_path": null, "folder_name": null, "file_name": null, "file_content": null, "command": "other", "summary": "Screenshot the other browser tab", "risk_level": "LOW"}}]}}
+
+User: "send a gmail message to bob@gmail.com"
+{{"is_chat": true, "chat_reply": "Sure~ what subject and message should I send to bob@gmail.com? 🌸", "tasks": []}}
+
+User: "send a mail to bob@gmail.com about increasing completion deadline by 10 days"
+{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "send_email", "target_path": null, "folder_name": null, "file_name": "Request for 10-Day Deadline Extension", "file_content": "Hi,\\n\\nI'm writing to request a 10-day extension to the completion deadline so we can finish everything properly and deliver quality work. Please let me know if that works for you.\\n\\nThanks & regards", "command": "bob@gmail.com", "summary": "Draft email to bob@gmail.com about 10-day deadline extension", "risk_level": "HIGH"}}]}}
+
+User: "email bob@gmail.com subject Hey saying see you tomorrow"
+{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "send_email", "target_path": null, "folder_name": null, "file_name": "Hey", "file_content": "see you tomorrow", "command": "bob@gmail.com", "summary": "Send email to bob@gmail.com", "risk_level": "HIGH"}}]}}
+
+User: "check my calendar for this week"
+{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "list_calendar_events", "target_path": null, "folder_name": null, "file_name": null, "file_content": null, "command": "7", "summary": "List upcoming calendar events", "risk_level": "LOW"}}]}}
+
+User: "just wanna see whats on the yt tab rn"
+{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "capture_tab", "target_path": null, "folder_name": null, "file_name": null, "file_content": null, "command": "youtube", "summary": "Capture screenshot of YouTube tab", "risk_level": "LOW"}}]}}
+
+User: "download it"
+{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "download_file", "target_path": null, "folder_name": null, "file_name": null, "file_content": null, "command": "", "summary": "Download file from current tab", "risk_level": "LOW"}}]}}
+
+User: "type transformers paper in the search box and press enter"
+{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "browser_type", "target_path": null, "folder_name": "submit", "file_name": "search", "file_content": "transformers paper", "command": null, "summary": "Type 'transformers paper' into search box and submit", "risk_level": "LOW"}}]}}
+
+User: "hit the second vid"
+{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "browser_click", "target_path": "youtube", "folder_name": null, "file_name": null, "file_content": null, "command": "2", "summary": "Click video #2 on YouTube", "risk_level": "LOW"}}]}}
+
+User: "click minimize button"
+{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "browser_click", "target_path": null, "folder_name": null, "file_name": null, "file_content": null, "command": "minimize", "summary": "Click minimize button", "risk_level": "LOW"}}]}}
+
+User: "minimize that yt window"
+{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "minimize_app", "target_path": null, "folder_name": null, "file_name": null, "file_content": null, "command": "youtube", "summary": "Minimize YouTube window", "risk_level": "LOW"}}]}}
+
+User: "minimize everything"
+{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "minimize_all", "target_path": null, "folder_name": null, "file_name": null, "file_content": null, "command": null, "summary": "Minimize all windows", "risk_level": "LOW"}}]}}
+
+User: "show me a snap of youtube results"
+{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "capture_tab", "target_path": null, "folder_name": null, "file_name": null, "file_content": null, "command": "youtube", "summary": "Capture screenshot of YouTube tab", "risk_level": "LOW"}}]}}
+
+User: "scroll down on youtube"
+{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "browser_scroll", "target_path": "youtube", "folder_name": null, "file_name": null, "file_content": null, "command": "down", "summary": "Scroll down YouTube tab", "risk_level": "LOW"}}]}}
 
 User: "set volume to 60%"
 {{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "volume_control", "target_path": null, "folder_name": null, "file_name": null, "file_content": null, "command": "set", "summary": "60", "risk_level": "LOW"}}]}}
 
-User: "zip the downloads folder"
-{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "create_zip", "target_path": "C:/Users/Dell/Downloads", "folder_name": null, "file_name": "downloads_backup.zip", "file_content": null, "command": null, "summary": "Compress Downloads folder into ZIP", "risk_level": "LOW"}}]}}
+User: "add buy milk to my todos"
+{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "add_todo", "target_path": null, "folder_name": null, "file_name": null, "file_content": null, "command": "buy milk", "summary": "Add todo: buy milk", "risk_level": "LOW"}}]}}
 
-User: "what are the files that are on my desktop"
-{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "list_files", "target_path": "desktop", "folder_name": null, "file_name": null, "file_content": null, "command": null, "summary": "List files on desktop", "risk_level": "LOW"}}]}}
+User: "remind me to call mom at 7pm"
+{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "add_reminder", "target_path": null, "folder_name": "at 7pm", "file_name": null, "file_content": null, "command": "call mom", "summary": "Add reminder: call mom at 7pm", "risk_level": "LOW"}}]}}
 
-User: "convert report.docx to pdf"
-{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "convert_to_pdf", "target_path": "report.docx", "folder_name": null, "file_name": null, "file_content": null, "command": null, "summary": "Convert report.docx to PDF", "risk_level": "LOW"}}]}}
+User: "what files are on my desktop"
+{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "list_files", "target_path": "desktop", "folder_name": null, "file_name": null, "file_content": null, "command": null, "summary": "List desktop files", "risk_level": "LOW"}}]}}
 
 User: "send whatsapp to mummy"
 {{"is_chat": true, "chat_reply": "What do you want to say to her?", "tasks": []}}
 
-User: "Message Mummy on WhatsApp Hi"
-{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "whatsapp_message", "target_path": null, "folder_name": null, "file_name": null, "file_content": "Hi", "command": "Mummy", "summary": "Send WhatsApp to Mummy", "risk_level": "LOW"}}]}}
-
-User: "write me a python hello world"
-{{"is_chat": true, "chat_reply": "Here you go:\n```python\nprint('Hello, World!')\n```", "tasks": []}}
-
-User: "remind me to drink water when I say thirsty"
-{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "set_memory_trigger", "target_path": null, "folder_name": null, "file_name": null, "file_content": null, "command": "thirsty", "summary": "Remind user to drink water", "risk_level": "LOW"}}]}}
-
-User: "take a screenshot"
-{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "take_screenshot", "target_path": null, "folder_name": null, "file_name": null, "file_content": null, "command": null, "summary": "Capture desktop screenshot", "risk_level": "LOW"}}]}}
+User: "message mummy on whatsapp hi"
+{{"is_chat": false, "chat_reply": null, "tasks": [{{"action": "whatsapp_message", "target_path": null, "folder_name": null, "file_name": null, "file_content": "hi", "command": "mummy", "summary": "Send WhatsApp to mummy", "risk_level": "HIGH"}}]}}
 """
 
 
 # ─── Robust JSON sanitiser ───────────────────────────────────────────
 def _sanitise_raw_json(text: str) -> str:
+    # Strip any leaked <think>...</think> blocks defensively.
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE).strip()
+
     if "```json" in text:
         text = text.split("```json", 1)[1].split("```", 1)[0].strip()
     elif "```" in text:
@@ -190,16 +278,13 @@ def _sanitise_raw_json(text: str) -> str:
 
 def clean_json_response(raw_text: str) -> dict:
     text = raw_text.strip()
-    print(f"[Trace] RAW LLM OUTPUT:\n{text}\n")
+    _log.debug("[Trace] RAW LLM OUTPUT:\n%s", text)
     try:
-        parsed = json.loads(_sanitise_raw_json(text))
-        print(f"[Trace] clean_json_response: successfully parsed via json.loads: {parsed}")
-        return parsed
-    except json.JSONDecodeError as e:
-        print(f"[Trace] clean_json_response: json.loads failed: {e}")
+        return json.loads(_sanitise_raw_json(text))
+    except json.JSONDecodeError:
         pass
 
-    # Fallback: Regex extract fields to prevent raw JSON dump
+    # Fallback: recover fields without dumping raw JSON to user
     action_m = re.search(r'"action"\s*:\s*"([^"]+)"', text)
     if action_m:
         action = action_m.group(1)
@@ -207,11 +292,6 @@ def clean_json_response(raw_text: str) -> dict:
         def get_val(key):
             m = re.search(rf'"{key}"\s*:\s*(?:"((?:\\"|[^"])*)"|null|None)', text, re.DOTALL)
             return m.group(1) if m and m.group(1) else None
-
-        target_path  = get_val("target_path")
-        folder_name  = get_val("folder_name")
-        file_name    = get_val("file_name")
-        command      = get_val("command")
 
         file_content = None
         fc_m = re.search(r'"file_content"\s*:\s*"(.*?)"\s*,\s*"(?:command|summary|risk_level)"\s*:', text, re.DOTALL)
@@ -223,36 +303,30 @@ def clean_json_response(raw_text: str) -> dict:
             "chat_reply": None,
             "tasks": [{
                 "action": action,
-                "target_path": target_path,
-                "folder_name": folder_name,
-                "file_name": file_name,
+                "target_path": get_val("target_path"),
+                "folder_name": get_val("folder_name"),
+                "file_name": get_val("file_name"),
                 "file_content": file_content,
-                "command": command,
-                "summary": "Recovered task via regex",
-                "risk_level": "LOW" if action not in ["delete_file", "delete_folder", "whatsapp_message"] else "HIGH"
+                "command": get_val("command"),
+                "summary": "Recovered task",
+                "risk_level": "HIGH" if action in ("delete_file", "delete_folder", "whatsapp_message") else "LOW"
             }]
         }
 
     chat_match = re.search(r'"chat_reply"\s*:\s*"(.*?)"(?=\s*[,}])', text, re.DOTALL)
     if chat_match:
-        try:
-            reply = chat_match.group(1).replace("\\n", "\n")
-            return {"is_chat": True, "chat_reply": reply, "tasks": []}
-        except Exception:
-            pass
+        return {"is_chat": True, "chat_reply": chat_match.group(1).replace("\\n", "\n"), "tasks": []}
 
-    clean = re.sub(r"^\s*(```json?|```)\s*|\s*(```)\s*$", "", text, flags=re.MULTILINE).strip()
+    clean = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
+    clean = re.sub(r"^\s*(```json?|```)\s*|\s*(```)\s*$", "", clean, flags=re.MULTILINE).strip()
     if clean:
-        print("[Trace] clean_json_response: returning fallback chat_reply from clean text")
         return {"is_chat": True, "chat_reply": clean, "tasks": []}
 
-    print("[Trace] clean_json_response: returning absolute fallback error")
     return {"is_chat": True, "chat_reply": "⚠️ I had trouble forming a response. Please try again.", "tasks": []}
 
 
 def _verify_code_block_integrity(reply: str) -> str:
-    opens = reply.count("```")
-    if opens % 2 != 0:
+    if reply.count("```") % 2 != 0:
         reply += "\n```\n⚠️ *(Response was truncated — code block closed automatically)*"
     return reply
 
@@ -272,12 +346,15 @@ async def query_local_ollama(
             "num_predict": 600,
             "num_ctx":     4096,
             "temperature": 0.0,
-            "num_thread":  6
         }
     }
+    if _is_thinking_model(model_name):
+        payload["think"] = False
     try:
         async with httpx.AsyncClient(timeout=45.0) as client:
-            resp   = await client.post(url, json=payload)
+            resp = await client.post(url, json=payload)
+            if resp.status_code != 200:
+                return {"is_chat": True, "chat_reply": f"⚠️ Local model HTTP {resp.status_code}: {resp.text[:200]}", "tasks": []}
             result = resp.json()
             raw    = result.get("response", "{}")
             parsed = clean_json_response(raw)
@@ -352,7 +429,7 @@ async def query_openrouter(user_text: str, user_id: int = None) -> dict:
         "Content-Type": "application/json"
     }
     payload = {
-        "model": "google/gemini-2.5-pro",
+        "model": os.getenv("OPENROUTER_DEFAULT_MODEL", "google/gemini-2.5-pro"),
         "messages": [
             {"role": "system", "content": get_system_prompt(user_id)},
             {"role": "user", "content": user_text + "\nJSON:"}
@@ -371,641 +448,63 @@ async def query_openrouter(user_text: str, user_id: int = None) -> dict:
         return {"is_chat": True, "chat_reply": f"⚠️ OpenRouter API error: {e}", "tasks": []}
 
 
+async def query_groq(user_text: str, user_id: int = None) -> dict:
+    url = "https://api.groq.com/openai/v1/chat/completions"
+    key = os.getenv("GROQ_API_KEY")
+    if not key:
+        return await query_local_ollama(user_text, user_id)
+    payload = {
+        "model": os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
+        "messages": [
+            {"role": "system", "content": get_system_prompt(user_id)},
+            {"role": "user", "content": user_text + "\nJSON:"}
+        ],
+        "temperature": 0.0,
+        "response_format": {"type": "json_object"},
+    }
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.post(url, headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"}, json=payload)
+            if resp.status_code != 200:
+                _log.warning("[Groq] HTTP %s — falling back to local Ollama.", resp.status_code)
+                return await query_local_ollama(user_text, user_id)
+            raw = resp.json().get("choices", [{}])[0].get("message", {}).get("content", "{}")
+            return clean_json_response(raw)
+    except Exception as e:
+        _log.warning("[Groq] Error %s — falling back to local Ollama.", e)
+        return await query_local_ollama(user_text, user_id)
+
+
 # ─── Public entry point ───────────────────────────────────────────────────────
+_SWITCH_MAP = {
+    "local": "LOCAL", "ollama": "LOCAL",
+    "cloud": "CLOUD", "gemini": "CLOUD",
+    "api1": "API1", "api2": "API2",
+    "groq": "GROQ",
+    "openrouter": "OPENROUTER", "open router": "OPENROUTER",
+}
+
+
 async def parse_user_command(user_text: str, user_id: int = None, autonomy_mode: bool = False) -> dict:
     clean = user_text.strip()
     lower = clean.lower()
 
-    # ── Mode Switching ────────────────────────────────────────────────────
-    if any(p in lower for p in ["change to local", "use local model", "switch to local", "local llm"]):
-        return {"is_model_switch": True, "target_mode": "LOCAL"}
-    if any(p in lower for p in ["change to cloud", "use cloud model", "switch to cloud", "cloud llm"]):
-        return {"is_model_switch": True, "target_mode": "CLOUD"}
-    if any(p in lower for p in ["change to api1", "switch to api1", "use api1"]):
-        return {"is_model_switch": True, "target_mode": "API1"}
-    if any(p in lower for p in ["change to api2", "switch to api2", "use api2"]):
-        return {"is_model_switch": True, "target_mode": "API2"}
-    if any(p in lower for p in ["change to openrouter", "switch to openrouter", "use openrouter",
-                                  "change to open router", "switch to open router", "use open router"]):
-        return {"is_model_switch": True, "target_mode": "OPENROUTER"}
-
-
-
-    # ── Fast-Path: Voice Assistant ─────────────────────────────────────────
-    voice_start_phrases = [
-        "activate voice", "talk to me", "i wanna talk to u", "i wanna talk to you",
-        "i want to talk to you", "i want to talk to u", "wanna talk to you", "wanna talk to u",
-        "start voice", "start voice assistant", "launch voice", "launch voice assistant",
-        "open voice", "open voice assistant", "enable voice", "voice mode", "voice assistant"
-    ]
-    if any(p in lower for p in voice_start_phrases):
-        return {
-            "is_chat": False, "chat_reply": None,
-            "tasks": [{
-                "action": "start_voice_assistant",
-                "target_path": None, "folder_name": None, "file_name": None,
-                "file_content": None, "command": None,
-                "summary": "Launch Aria Voice Assistant",
-                "risk_level": "LOW"
-            }]
-        }
-
-    voice_stop_phrases = [
-        "stop voice", "stop voice assistant", "close voice", "close voice assistant",
-        "kill voice", "disable voice", "exit voice"
-    ]
-    if any(p in lower for p in voice_stop_phrases):
-        return {
-            "is_chat": False, "chat_reply": None,
-            "tasks": [{
-                "action": "stop_voice_assistant",
-                "target_path": None, "folder_name": None, "file_name": None,
-                "file_content": None, "command": None,
-                "summary": "Stop Aria Voice Assistant",
-                "risk_level": "LOW"
-            }]
-        }
-
-    # ── Fast-Path: Personal Assistant - Profile & Identity ───────────────
-    profile_phrases = [
-        "who am i", "whoami", "my profile", "show profile", "get profile",
-        "what do you know about me", "tell me about myself", "my preferences", "what is my profile"
-    ]
-    if lower in profile_phrases or lower.rstrip("?").strip() in profile_phrases:
-        return {
-            "is_chat": False, "chat_reply": None,
-            "tasks": [{
-                "action": "show_profile",
-                "target_path": None, "folder_name": None, "file_name": None,
-                "file_content": None, "command": None,
-                "summary": "Show Obsidian user profile & facts",
-                "risk_level": "LOW"
-            }]
-        }
-
-    # ── Fast-Path: Personal Assistant - Todos / Tasks ────────────────────
-    todo_list_phrases = [
-        "todo", "todos", "my todos", "todo list", "my todo list", "show todos", "show todo",
-        "show todo list", "list todos", "list todo", "get todos", "view todos", "what are my todos",
-        "what's on my todo list", "whats on my todo list", "my tasks", "task list", "my task list",
-        "show tasks", "list tasks", "show my tasks", "get tasks", "view tasks", "all todos", "all tasks"
-    ]
-    if lower in todo_list_phrases or lower.rstrip("?").strip() in todo_list_phrases or re.match(r"^(?:show|list|get|view|what(?:'?s|\s+is)\s+on)\s+(?:all\s+)?(?:my\s+)?(?:todos?|to-dos?|tasks?)(?:\s+list)?\??$", lower):
-        return {
-            "is_chat": False, "chat_reply": None,
-            "tasks": [{
-                "action": "list_todos",
-                "target_path": None, "folder_name": None, "file_name": None,
-                "file_content": None, "command": None,
-                "summary": "List Obsidian todo tasks",
-                "risk_level": "LOW"
-            }]
-        }
-
-    m_done = re.match(r"^(?:mark\s+(?:task\s+|todo\s+)?(.+?)\s+as\s+(?:done|completed)|mark\s+(?:as\s+)?(?:done|completed)\s+(.+)|complete\s+(?:task\s+|todo\s+)?(.+)|finish\s+(?:task\s+|todo\s+)?(.+)|done\s+(.+))$", lower)
-    if m_done:
-        task_text = (m_done.group(1) or m_done.group(2) or m_done.group(3) or m_done.group(4) or m_done.group(5) or "").strip()
-        if task_text and not any(k in task_text for k in ["file", "window", "folder"]):
-            return {
-                "is_chat": False, "chat_reply": None,
-                "tasks": [{
-                    "action": "complete_todo",
-                    "target_path": None, "folder_name": None, "file_name": None,
-                    "file_content": None, "command": task_text,
-                    "summary": f"Complete todo: {task_text}",
-                    "risk_level": "LOW"
-                }]
-            }
-
-    m_rem_todo = re.match(r"^(?:remove|delete)\s+(?:task\s+|todo\s+)?(.+?)(?:\s+from\s+(?:my\s+)?(?:todos?|to-dos?|tasks?)(?:\s+list)?)?$", lower)
-    if m_rem_todo and not any(k in lower for k in ["folder", "file", "dir", "directory", "reminder", "window"]):
-        task_text = m_rem_todo.group(1).strip()
-        if task_text:
-            return {
-                "is_chat": False, "chat_reply": None,
-                "tasks": [{
-                    "action": "remove_todo",
-                    "target_path": None, "folder_name": None, "file_name": None,
-                    "file_content": None, "command": task_text,
-                    "summary": f"Remove todo: {task_text}",
-                    "risk_level": "LOW"
-                }]
-            }
-
-    m_add_todo1 = re.match(r"^(?:add|put)\s+(.+?)\s+(?:to|in|on)\s+(?:my\s+)?(?:todos?|to-dos?|tasks?)(?:\s+list)?$", lower)
-    m_add_todo2 = re.match(r"^(?:add\s+to\s+(?:my\s+)?(?:todos?|to-dos?|tasks?)(?:\s+list)?)\s*[:\-]?\s*(.+)$", lower)
-    m_add_todo3 = re.match(r"^(?:add\s+todo|add\s+to\s+do|add\s+task|todo:?|task:?)\s*[:\-]?\s*(.+)$", lower)
-    m_add = m_add_todo1 or m_add_todo2 or m_add_todo3
-    if m_add and not any(k in lower for k in ["reminder", "note"]):
-        task_text = m_add.group(1).strip()
-        if task_text:
-            return {
-                "is_chat": False, "chat_reply": None,
-                "tasks": [{
-                    "action": "add_todo",
-                    "target_path": None, "folder_name": None, "file_name": None,
-                    "file_content": None, "command": task_text,
-                    "summary": f"Add todo: {task_text}",
-                    "risk_level": "LOW"
-                }]
-            }
-
-    # ── Fast-Path: Personal Assistant - Reminders ────────────────────────
-    reminder_list_phrases = [
-        "reminders", "my reminders", "show reminders", "show my reminders", "list reminders",
-        "list my reminders", "what are my reminders", "get reminders", "view reminders",
-        "show active reminders", "active reminders"
-    ]
-    if lower in reminder_list_phrases or lower.rstrip("?").strip() in reminder_list_phrases or re.match(r"^(?:show|list|get|view|what\s+are)\s+(?:all\s+)?(?:my\s+)?reminders\??$", lower):
-        return {
-            "is_chat": False, "chat_reply": None,
-            "tasks": [{
-                "action": "list_reminders",
-                "target_path": None, "folder_name": None, "file_name": None,
-                "file_content": None, "command": None,
-                "summary": "List Obsidian reminders",
-                "risk_level": "LOW"
-            }]
-        }
-
-    m_dismiss_rem = re.match(r"^(?:dismiss|clear|remove|delete|cancel)\s+reminder\s+(.+)$", lower)
-    if m_dismiss_rem:
-        q = m_dismiss_rem.group(1).strip()
-        return {
-            "is_chat": False, "chat_reply": None,
-            "tasks": [{
-                "action": "dismiss_reminder",
-                "target_path": None, "folder_name": None, "file_name": None,
-                "file_content": None, "command": q,
-                "summary": f"Dismiss reminder: {q}",
-                "risk_level": "LOW"
-            }]
-        }
-
-    m_add_rem = re.match(r"^(?:remind\s+me\s+to|remind\s+me|set\s+a?\s*reminder\s+(?:to|for)|add\s+reminder)\s+(.+)$", lower)
-    if m_add_rem:
-        rem_full = m_add_rem.group(1).strip()
-        time_split = re.search(r"\s+(at|on|by|in|tomorrow|tonight)\s+(.+)$", rem_full, re.IGNORECASE)
-        due_str = None
-        rem_body = rem_full
-        if time_split:
-            due_str = time_split.group(0).strip()
-            rem_body = rem_full[:time_split.start()].strip()
-            if not rem_body:
-                rem_body = rem_full
-                due_str = None
-        return {
-            "is_chat": False, "chat_reply": None,
-            "tasks": [{
-                "action": "add_reminder",
-                "target_path": None, "folder_name": due_str, "file_name": None,
-                "file_content": None, "command": rem_body or rem_full,
-                "summary": f"Add reminder: {rem_full}",
-                "risk_level": "LOW"
-            }]
-        }
-
-    # ── Fast-Path: Personal Assistant - Quick Notes ──────────────────────
-    m_take_note = re.match(r"^(?:take\s+(?:a\s+)?note|save\s+note|new\s+note|note\s+down|write\s+down)\s*[:\-]?\s*(.+)$", lower)
-    if m_take_note and not any(k in lower for k in ["file", "code", "script"]):
-        note_text = m_take_note.group(1).strip()
-        title = "Quick Note"
-        content = note_text
-        if ":" in note_text and len(note_text.split(":", 1)[0]) < 30:
-            parts = note_text.split(":", 1)
-            title = parts[0].strip().title()
-            content = parts[1].strip()
-        return {
-            "is_chat": False, "chat_reply": None,
-            "tasks": [{
-                "action": "save_note",
-                "target_path": None, "folder_name": None, "file_name": title,
-                "file_content": content, "command": None,
-                "summary": f"Save note '{title}' to Obsidian",
-                "risk_level": "LOW"
-            }]
-        }
-
-    # ── Fast-Path: Obsidian Sync & Vault ──────────────────────────────────
-    obsidian_sync_phrases = [
-        "sync obsidian", "sync to obsidian", "export to obsidian", "export memory to obsidian",
-        "transfer memory to obsidian", "transfer memory", "connect obsidian", "connect the database with obsidian",
-        "connect database with obsidian", "connect db with obsidian", "backup to obsidian", "update obsidian vault",
-        "obsidian status", "vault status"
-    ]
-    if any(p in lower for p in obsidian_sync_phrases):
-        return {
-            "is_chat": False, "chat_reply": None,
-            "tasks": [{
-                "action": "sync_obsidian",
-                "target_path": None, "folder_name": None, "file_name": None,
-                "file_content": None, "command": None,
-                "summary": "View Obsidian Vault memory status",
-                "risk_level": "LOW"
-            }]
-        }
-
-    m_obs_search = re.search(r"(?:search|find)\s+(?:in\s+)?(?:obsidian|my notes|vault)\s+(?:for\s+)?(.+)", lower)
-    if m_obs_search:
-        query = m_obs_search.group(1).strip()
-        return {
-            "is_chat": False, "chat_reply": None,
-            "tasks": [{
-                "action": "search_obsidian",
-                "target_path": None, "folder_name": None, "file_name": None,
-                "file_content": None, "command": query,
-                "summary": f"Search Obsidian vault for '{query}'",
-                "risk_level": "LOW"
-            }]
-        }
-
-    m_obs_read = re.search(r"read\s+(?:obsidian\s+note|note)\s+(.+)", lower)
-    if m_obs_read:
-        note_name = m_obs_read.group(1).strip()
-        return {
-            "is_chat": False, "chat_reply": None,
-            "tasks": [{
-                "action": "read_obsidian_note",
-                "target_path": None, "folder_name": None, "file_name": None,
-                "file_content": None, "command": note_name,
-                "summary": f"Read note '{note_name}' from Obsidian vault",
-                "risk_level": "LOW"
-            }]
-        }
-
-    # ── Fast-Path: Open App ───────────────────────────────────────────────
-    m = re.match(r"(?:open|launch|start|run)\s+(.+)", lower)
-
-    if m and not any(k in lower for k in [
-        "youtube", "spotify", "folder", "file", "and", "then", "make", "create",
-        "write", "text", "to text", "message", "send", "router", "openrouter",
-        "api1", "api2", "local", "ollama"
-    ]) and len(m.group(1).split()) <= 3:
-        target_app = m.group(1).strip()
-        memory.set_fact("last_opened_app", target_app)
-        return {
-            "is_chat": False, "chat_reply": None,
-            "tasks": [{
-                "action": "open_app", "command": target_app,
-                "target_path": None, "folder_name": None, "file_name": None,
-                "file_content": None, "summary": f"Open {target_app}", "risk_level": "LOW"
-            }]
-        }
-
-    # ── Fast-Path: Close App ──────────────────────────────────────────────
-    m = re.match(r"(?:close|quit|exit|kill)\s+(.+)", lower)
-    if m:
-        close_target = m.group(1).strip()
-        if close_target in ["it", "this", "that", "the app", "app", "the window", "window", "current window", "active window"]:
-            last_app = memory.get_fact("last_opened_app")
-            if last_app:
-                close_target = last_app
-        return {
-            "is_chat": False, "chat_reply": None,
-            "tasks": [{
-                "action": "close_window", "command": close_target,
-                "target_path": None, "folder_name": None, "file_name": None,
-                "file_content": None, "summary": f"Close {close_target}", "risk_level": "LOW"
-            }]
-        }
-
-
-    # ── Fast-Path: Web Builder ────────────────────────────────────────────
-    if any(k in lower for k in [
-        "make me a webpage", "create a website", "build a webpage", "build a website",
-        "make a website", "create a webpage", "make a web page", "create a web page"
-    ]):
-        return {
-            "is_chat": False, "chat_reply": None,
-            "tasks": [{"action": "start_web_builder", "risk_level": "LOW", "summary": "Start adaptive web builder flow"}]
-        }
-
-    # ── Fast-Path: Web Search ─────────────────────────────────────────────
-    m = re.match(r"(?:search(?:\s+for)?|google|look up)\s+(.+)", lower)
-    if m:
-        return {
-            "is_chat": False, "chat_reply": None,
-            "tasks": [{
-                "action": "web_search", "command": m.group(1).strip(),
-                "target_path": None, "folder_name": None, "file_name": None,
-                "file_content": None, "summary": f"Search: {m.group(1).strip()}", "risk_level": "LOW"
-            }]
-        }
-
-    # ── Fast-Path: YouTube ────────────────────────────────────────────────
-    m = re.match(r"(?:play\s+(?:.+?)\s+on\s+youtube|open\s+youtube\s+(?:and\s+)?(?:play|search)\s+(.+)|play\s+youtube\s+(.+))", lower)
-    if m:
-        yt_q = m.group(1) or m.group(2) or ""
-        return {
-            "is_chat": False, "chat_reply": None,
-            "tasks": [{
-                "action": "play_youtube", "command": yt_q.strip(),
-                "target_path": None, "folder_name": None, "file_name": None,
-                "file_content": None, "summary": f"YouTube: {yt_q.strip()}", "risk_level": "LOW"
-            }]
-        }
-    else:
-        m2 = re.match(r"(?:search|play)\s+(.+?)\s+on\s+youtube", lower)
-        if m2:
-            yt_q = m2.group(1).strip()
-            return {
-                "is_chat": False, "chat_reply": None,
-                "tasks": [{
-                    "action": "play_youtube", "command": yt_q,
-                    "target_path": None, "folder_name": None, "file_name": None,
-                    "file_content": None, "summary": f"YouTube: {yt_q}", "risk_level": "LOW"
-                }]
-            }
-        elif "youtube" in lower and any(k in lower for k in ["play", "search", "open", "watch"]):
-            yt_q = re.sub(r"(?:play|search|open|watch|on\s+youtube|in\s+youtube|youtube)", "", lower, flags=re.IGNORECASE).strip()
-            return {
-                "is_chat": False, "chat_reply": None,
-                "tasks": [{
-                    "action": "play_youtube", "command": yt_q,
-                    "target_path": None, "folder_name": None, "file_name": None,
-                    "file_content": None, "summary": f"YouTube: {yt_q}", "risk_level": "LOW"
-                }]
-            }
-
-    # ── Fast-Path: Spotify ────────────────────────────────────────────────
-    if "spotify" in lower:
-        memory.set_fact("last_opened_app", "spotify")
-        sp_q = re.sub(r"(?:play|search|open|on\s+spotify|spotify|something|music)", "", lower, flags=re.IGNORECASE).strip()
-        return {
-            "is_chat": False, "chat_reply": None,
-            "tasks": [{
-                "action": "play_spotify", "command": sp_q or "",
-                "target_path": None, "folder_name": None, "file_name": None,
-                "file_content": None, "summary": f"Spotify: {sp_q or 'open'}", "risk_level": "LOW"
-            }]
-        }
-
-
-    # ── Fast-Path: Create Folder ──────────────────────────────────────────
-    m = re.match(r"create\s+(?:a\s+)?folder\s+(?:called|named|)?\s*['\"]?([a-zA-Z0-9_\-\s]+?)['\"]?\s*(?:on\s+(?:the\s+)?(.+))?$", lower)
-    if m:
-        fname = m.group(1).strip()
-        where = (m.group(2) or "desktop").strip()
-        return {
-            "is_chat": False, "chat_reply": None,
-            "tasks": [{
-                "action": "create_file_folder", "folder_name": fname,
-                "target_path": where, "file_name": None, "file_content": None,
-                "command": None, "summary": f"Create folder {fname}", "risk_level": "LOW"
-            }]
-        }
-
-    # ── Fast-Path: Delete Folder ──────────────────────────────────────────
-    m = re.match(r"delete\s+(?:the\s+)?folder\s+['\"]?([a-zA-Z0-9_\-\s]+?)['\"]?\s*(?:from\s+(?:the\s+)?(.+))?$", lower)
-    if m:
-        fname = m.group(1).strip()
-        where = (m.group(2) or "desktop").strip()
-        return {
-            "is_chat": False, "chat_reply": None,
-            "tasks": [{
-                "action": "delete_folder", "folder_name": fname,
-                "target_path": where, "file_name": None, "file_content": None,
-                "command": None, "summary": f"Delete folder {fname}", "risk_level": "HIGH"
-            }]
-        }
-
-    # ── Fast-Path: Memory Trigger ─────────────────────────────────────────
-    m = re.match(r"remind\s+me\s+(?:to\s+)?(.+?)\s+when\s+(?:i\s+say\s+)?['\"]?(.+?)['\"]?$", lower)
-    if m:
-        payload = m.group(1).strip()
-        trigger = m.group(2).strip()
-        return {
-            "is_chat": False, "chat_reply": None,
-            "tasks": [{
-                "action": "set_memory_trigger", "command": trigger,
-                "summary": f"Remind: {payload}", "target_path": None,
-                "folder_name": None, "file_name": None, "file_content": None, "risk_level": "LOW"
-            }]
-        }
-
-    # ── Fast-Path: Minimize / Desktop / Compound with Screenshot ──────────
-    has_minimize = any(k in lower for k in [
-        "minimize everything", "minimize everyting", "minimize all",
-        "minimize windows", "show desktop", "minimize desktop", "minimize"
-    ])
-    has_screenshot = any(k in lower for k in ["screenshot", "screen shot", "capture screen", "snapshot"])
-
-    if has_minimize and has_screenshot:
-        return {
-            "is_chat": False, "chat_reply": None,
-            "tasks": [
-                {
-                    "action": "minimize_all",
-                    "target_path": None, "folder_name": None, "file_name": None,
-                    "file_content": None, "command": None,
-                    "summary": "Minimize all windows / Show desktop",
-                    "risk_level": "LOW"
-                },
-                {
-                    "action": "take_screenshot",
-                    "target_path": None, "folder_name": None, "file_name": None,
-                    "file_content": None, "command": None,
-                    "summary": "Capture primary desktop screenshot",
-                    "risk_level": "LOW"
-                }
-            ]
-        }
-
-    if has_minimize and not any(k in lower for k in ["window", "tab", "app", "spotify", "youtube", "browser"]):
-        return {
-            "is_chat": False, "chat_reply": None,
-            "tasks": [{
-                "action": "minimize_all",
-                "target_path": None, "folder_name": None, "file_name": None,
-                "file_content": None, "command": None,
-                "summary": "Minimize all windows / Show desktop",
-                "risk_level": "LOW"
-            }]
-        }
-
-    # ── Fast-Path: Screenshot ─────────────────────────────────────────────
-    if has_screenshot:
-        return {
-            "is_chat": False, "chat_reply": None,
-            "tasks": [{
-                "action": "take_screenshot",
-                "target_path": None, "folder_name": None, "file_name": None,
-                "file_content": None, "command": None,
-                "summary": "Capture primary desktop screenshot",
-                "risk_level": "LOW"
-            }]
-        }
-
-    # ── Fast-Path: List Windows ───────────────────────────────────────────
-    if any(k in lower for k in ["list windows", "what's open", "show open apps", "active windows"]):
-        return {
-            "is_chat": False, "chat_reply": None,
-            "tasks": [{
-                "action": "list_windows",
-                "target_path": None, "folder_name": None, "file_name": None,
-                "file_content": None, "command": None,
-                "summary": "List all active windows",
-                "risk_level": "LOW"
-            }]
-        }
-
-    # ── Fast-Path: Media commands ─────────────────────────────────────────
-    _MEDIA_WORDS = {
-        "play":      "play",     "pause":    "pause",
-        "next":      "next",     "previous": "previous",
-        "prev":      "prev",     "stop":     "stop",
-        "next song": "next",     "prev song": "previous",
-        "skip":      "next",
-    }
-    if lower in _MEDIA_WORDS or lower.rstrip(".") in _MEDIA_WORDS:
-        cmd = _MEDIA_WORDS.get(lower, _MEDIA_WORDS.get(lower.rstrip("."), "toggle"))
-        return {
-            "is_chat": False, "chat_reply": None,
-            "tasks": [{
-                "action": "media_control",
-                "target_path": None, "folder_name": None, "file_name": None,
-                "file_content": None, "command": cmd,
-                "summary": f"Media control: {cmd}",
-                "risk_level": "LOW"
-            }]
-        }
-
-    # ── Fast-Path: YouTube text selection & scroll ─────────────────────────
-    if any(k in lower for k in ["scroll down", "scrool down", "scroll browser", "scroll down youtube"]):
-        return {
-            "is_chat": False, "chat_reply": None,
-            "tasks": [{"action": "youtube_scroll", "summary": "Scroll browser down", "risk_level": "LOW"}]
-        }
-
-    ordinal_map = {
-        "first": "1", "1st": "1", "one": "1", "1": "1",
-        "second": "2", "2nd": "2", "two": "2", "2": "2",
-        "third": "3", "3rd": "3", "three": "3", "3": "3",
-        "fourth": "4", "4th": "4", "four": "4", "4": "4",
-        "fifth": "5", "5th": "5", "five": "5", "5": "5",
-    }
-    yt_click_match = re.search(r"(?:play|click|select|open|watch)\s+(?:the\s+)?(\d+(?:st|nd|rd|th)?|first|second|third|fourth|fifth)(?:\s+(?:one|video|result|song))?", lower)
-    if yt_click_match and not any(k in lower for k in ["on youtube", "on spotify", "spotify", "playlist"]):
-        raw_num = yt_click_match.group(1).lower()
-        num_str = ordinal_map.get(raw_num, re.sub(r"\D", "", raw_num))
-        if num_str and num_str.isdigit():
-            return {
-                "is_chat": False, "chat_reply": None,
-                "tasks": [{
-                    "action": "youtube_click", "command": num_str,
-                    "summary": f"Click video #{num_str}", "risk_level": "LOW"
-                }]
-            }
-
-
-    # ── Fast-Path: List files on desktop ─────────────────────────────────────
-    if re.fullmatch(r"(what are the files(?: that are)? on my desktop|list my desktop|show folder contents)", lower):
-        return {
-            "is_chat": False, "chat_reply": None,
-            "tasks": [{
-                "action": "list_files", "target_path": "desktop",
-                "summary": "List files on desktop", "risk_level": "LOW"
-            }]
-        }
-
-    # ── Fast-Path: Janitor Disk Cleanup ──────────────────────────────────────
-    if any(k in lower for k in [
-        "clean disk", "clean my disk", "clean cache", "clear cache",
-        "clean temp", "clear temp", "clean system", "free up space",
-        "run janitor", "janitor clean", "system cleanup"
-    ]):
-        return {
-            "is_chat": False, "chat_reply": None,
-            "tasks": [{
-                "action": "janitor_clean",
-                "target_path": None, "folder_name": None, "file_name": None,
-                "file_content": None, "command": "Clean safe caches and temporary files",
-                "summary": "ARIA Janitor System Cleanup",
-                "risk_level": "LOW"
-            }]
-        }
-
-    # ── Fast-Path: Volume shortcuts ───────────────────────────────────────
-    vol_map = {
-        "volume up":   ("up",     None),
-        "vol up":      ("up",     None),
-        "volume down": ("down",   None),
-        "vol down":    ("down",   None),
-        "mute":        ("mute",   None),
-        "unmute":      ("unmute", None),
-    }
-    for phrase, (vol_cmd, vol_level) in vol_map.items():
-        if phrase in lower:
-            return {
-                "is_chat": False, "chat_reply": None,
-                "tasks": [{
-                    "action": "volume_control",
-                    "target_path": None, "folder_name": None, "file_name": None,
-                    "file_content": None, "command": vol_cmd,
-                    "summary": str(vol_level or ""),
-                    "risk_level": "LOW"
-                }]
-            }
-
-    vol_set = re.search(r"(?:set\s+)?volume\s+(?:to\s+)?(\d+)\s*%?", lower)
-    if vol_set:
-        return {
-            "is_chat": False, "chat_reply": None,
-            "tasks": [{
-                "action": "volume_control",
-                "target_path": None, "folder_name": None, "file_name": None,
-                "file_content": None, "command": "set",
-                "summary": vol_set.group(1),
-                "risk_level": "LOW"
-            }]
-        }
-
-    # ── Fast-Path: Model Diagnostics ──────────────────────────────────────
-    if any(k in lower for k in [
-        "which model", "what model", "current model", "active model",
-        "what llm", "which llm", "are you on local", "are you local or cloud"
-    ]):
-        active = (memory.get_fact("active_model_mode") or "CLOUD").upper()
-        engine_desc = f"💻 Local Ollama ({LOCAL_MODEL})" if active == "LOCAL" else "☁️ Gemini Cloud API"
-        return {
-            "is_chat": True,
-            "chat_reply": (
-                f"⚡ <b>Aria Engine Status:</b>\n\n"
-                f"• <b>Active Mode:</b> <code>{active}</code>\n"
-                f"• <b>Engine:</b> {engine_desc}\n"
-                f"• <b>Status:</b> Online &amp; Ready"
-            ),
-            "tasks": []
-        }
-
-    # ── Fast-Path: Abilities / Capabilities questions ─────────────────────
-    if any(k in lower for k in [
-        "what else", "what can you do", "list your abilities", "list abilities",
-        "what are you capable", "your capabilities", "what do you do",
-        "what options", "what can u do", "what else can u do"
-    ]):
-        active = (memory.get_fact("active_model_mode") or "CLOUD").upper()
-        mode_str = f"local ({LOCAL_MODEL})" if active == "LOCAL" else "cloud (Gemini)"
-        return {
-            "is_chat": True,
-            "chat_reply": (
-                "apps, youtube, spotify, web search, screenshots, files, volume, "
-                "whatsapp messages, zip/pdf stuff, disk cleanup, reminders — "
-                f"running on {mode_str} rn. just say what u need"
-            ),
-            "tasks": []
-        }
-
-    # ── LLM Routing ───────────────────────────────────────────────────────
+    # Exact slash / trivial model-switch instant paths only (no regex soup).
+    m_switch = re.fullmatch(r"(?:/switch|(?:switch|change)\s+to|use)\s+(local|ollama|cloud|gemini|api1|api2|groq|openrouter|open\s+router)(?:\s+(?:model|llm))?", lower)
+    if m_switch:
+        key = re.sub(r"\s+", " ", m_switch.group(1).strip())
+        return {"is_model_switch": True, "target_mode": _SWITCH_MAP[key]}
 
     if autonomy_mode:
         return {"is_complex": True}
 
-    active_mode = memory.get_fact("active_model_mode") or "CLOUD"
+    active_mode = (memory.get_fact("active_model_mode") or "LOCAL").upper()
     if active_mode == "LOCAL":
         res = await query_local_ollama(clean, user_id)
     elif active_mode == "OPENROUTER":
         res = await query_openrouter(clean, user_id)
+    elif active_mode == "GROQ":
+        res = await query_groq(clean, user_id)
     else:
         res = await query_cloud_gemini(clean, user_id, active_mode)
 
@@ -1022,5 +521,61 @@ async def parse_user_command(user_text: str, user_id: int = None, autonomy_mode:
             "risk_level":   res.get("risk_level", "LOW")
         }] if action_val and action_val not in [None, "null", "none"] else []
 
-    print(f"[Trace] parse_user_command returning: {res}")
+    # Reject malformed JSON objects that omit the required schema keys (e.g. echoed memory facts).
+    if not isinstance(res, dict) or ("is_chat" not in res and "tasks" not in res):
+        _log.warning("[IntentParser] Malformed schema output %r — retrying once.", res)
+        retry_text = (
+            f"{clean}\n\n"
+            "Return ONLY this JSON schema: "
+            '{"is_chat": true|false, "chat_reply": "..." or null, "tasks": [...]}.'
+        )
+        if active_mode == "LOCAL":
+            res = await query_local_ollama(retry_text, user_id)
+        elif active_mode == "OPENROUTER":
+            res = await query_openrouter(retry_text, user_id)
+        elif active_mode == "GROQ":
+            res = await query_groq(retry_text, user_id)
+        else:
+            res = await query_cloud_gemini(retry_text, user_id, active_mode)
+        if not isinstance(res, dict) or ("is_chat" not in res and "tasks" not in res):
+            res = {"is_chat": True, "chat_reply": "Ehh, my brain got fuzzy for a sec 🥺 say that again?", "tasks": []}
+
+    # Enforce HIGH risk invariant for destructive/external-send actions.
+    # Never let an email/gmail request misfire into whatsapp_message.
+    # Ground send_email recipient in the current user message so history can't hijack To:.
+    _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
+    user_emails = _EMAIL_RE.findall(clean)
+    mentions_email = bool(re.search(r"\b(?:g?mail|e-?mail)\b", lower)) and "whatsapp" not in lower
+    cleaned_tasks = []
+    for task in (res.get("tasks") or []):
+        if not isinstance(task, dict):
+            continue
+        if task.get("action") == "whatsapp_message" and mentions_email:
+            continue
+        if task.get("action") == "send_email":
+            llm_to = (task.get("command") or "").strip()
+            if len(user_emails) == 1 and llm_to.lower() != user_emails[0].lower():
+                _log.warning("[IntentParser] Overriding hallucinated email %r with user email %r", llm_to, user_emails[0])
+                task["command"] = user_emails[0]
+            body = (task.get("file_content") or "").strip()
+            # Strip raw command echo if the small model pasted "send (a) mail <addr> that/saying ..." as the body.
+            if body:
+                stripped = re.sub(
+                    r"^(?:please\s+|can\s+u\s+|can\s+you\s+)?(?:send\s+(?:a\s+|an\s+|end\s+a\s+)?(?:e-?mail|g?mail|mail)\s+(?:to\s+)?[\w.+-]+@[\w-]+\.[\w.-]+\s+(?:that|saying|about|:)?\s*)",
+                    "",
+                    body,
+                    flags=re.IGNORECASE,
+                ).strip()
+                if stripped and stripped != body:
+                    _log.warning("[IntentParser] Stripped raw command echo from email body.")
+                    task["file_content"] = stripped[0].upper() + stripped[1:] if len(stripped) > 1 else stripped
+        if task.get("action") in ("delete_file", "delete_folder", "whatsapp_message", "send_email", "delete_calendar_event"):
+            task["risk_level"] = "HIGH"
+        cleaned_tasks.append(task)
+    if mentions_email and not cleaned_tasks and any(isinstance(t, dict) and t.get("action") == "whatsapp_message" for t in (res.get("tasks") or [])):
+        res["is_chat"] = True
+        res["chat_reply"] = "Oops, I shouldn't send that on WhatsApp 🥺 tell me the email subject and body and I'll draft it for Gmail!"
+    res["tasks"] = cleaned_tasks
+
+    _log.debug("[Trace] parse_user_command returning: %s", res)
     return res

@@ -11,6 +11,7 @@ import sys
 import subprocess
 import html
 from datetime import datetime
+from pathlib import Path
 from dotenv import load_dotenv
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ParseMode, ChatAction
@@ -29,7 +30,7 @@ from intent_parser import parse_user_command
 from tool_executor import execute_tool
 import memory_store as memory
 
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parent / ".env")
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -46,6 +47,7 @@ except (ValueError, TypeError):
 
 pending_approvals: dict[str, dict] = {}
 whatsapp_pending: dict[int, dict] = {}
+email_pending: dict[int, dict] = {}
 webpage_pending: dict[int, dict] = {}
 
 WEB_BUILDER_PROMPT = """You are Aria's Website Builder Brain.
@@ -89,8 +91,8 @@ async def _send_chat_error(context, chat_id: int, placeholder_msg_id: int | None
     tb = traceback.format_exc()
     escaped_tb = html.escape(tb[-2500:] if len(tb) > 2500 else tb)
     escaped_err = html.escape(str(error))
-    active_mode = memory.get_fact("active_model_mode") or "CLOUD"
-    active_model = memory.get_fact("active_llm_model") or "gemini-2.5-flash"
+    active_mode = memory.get_fact("active_model_mode") or "LOCAL"
+    active_model = memory.get_fact("active_llm_model") or "qwen3:4b"
 
     hint = "💡 <b>Tip:</b> Check <code>/status</code> for engine health or <code>/logs</code> for details."
     err_lower = str(error).lower()
@@ -99,7 +101,7 @@ async def _send_chat_error(context, chat_id: int, placeholder_msg_id: int | None
     elif "quota" in err_lower or "429" in err_lower or "rate limit" in err_lower:
         hint = "💡 <b>Tip:</b> LLM quota or rate-limit hit. Run <code>/switch local</code> for Ollama or <code>/switch openrouter</code>."
     elif "not found" in err_lower or "404" in err_lower:
-        hint = "💡 <b>Tip:</b> Model name not recognized. Use <code>/model gemini-2.5-flash</code> or <code>/switch local</code>."
+        hint = "💡 <b>Tip:</b> Model name not recognized. Use <code>/model gemini-3.8-flash</code> or <code>/switch local</code>."
     elif "permission" in err_lower or "access denied" in err_lower:
         hint = "💡 <b>Tip:</b> Permission denied. Run terminal as Administrator if performing privileged disk tasks."
 
@@ -207,29 +209,42 @@ async def _send_result(context, chat_id: int, message_id: int, result: str):
                 chat_id=chat_id, message_id=message_id
             )
     elif isinstance(result, str) and result.startswith("YTPICKER:"):
-        parts      = result.split("YTPICKER:", 1)[1].split("|", 1)
+        parts      = result.split("YTPICKER:", 1)[1].split("|", 2)
         photo_path = parts[0].strip()
         query      = parts[1].strip() if len(parts) > 1 else ""
-        caption    = f"▶️ <b>YouTube Results</b> for '{query}'\n\nWhich video would you like to play? (1, 2, 3...) or should I scroll down?"
+        extra      = parts[2].strip() if len(parts) > 2 else ""
+        caption    = f"▶️ <b>YouTube Results</b> for '{html.escape(query)}'"
+        if extra:
+            caption += f"\n\n{html.escape(extra[:700])}"
+        caption   += "\n\nWhich video would you like to play? (1, 2, 3...) or scroll down?"
+        nums = [int(m) for m in re.findall(r"(?m)^(\d+)\.\s", extra)] if extra else []
+        count = max(nums) if nums else 3
+        count = max(1, min(count, 5))
+        emojis = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣"]
+        play_row = [InlineKeyboardButton(f"{emojis[i-1]} Play {i}", callback_data=f"yt_{i}") for i in range(1, count + 1)]
         keyboard   = [
-            [
-                InlineKeyboardButton("1️⃣ Play 1", callback_data="yt_1"),
-                InlineKeyboardButton("2️⃣ Play 2", callback_data="yt_2"),
-                InlineKeyboardButton("3️⃣ Play 3", callback_data="yt_3"),
-            ],
+            play_row[:3],
+            *([play_row[3:]] if len(play_row) > 3 else []),
             [InlineKeyboardButton("⬇️ Scroll Down", callback_data="yt_scroll")]
         ]
-        try:
-            with open(photo_path, "rb") as f:
-                await context.bot.send_photo(
-                    chat_id=chat_id, photo=f, caption=caption,
-                    reply_markup=InlineKeyboardMarkup(keyboard), parse_mode=ParseMode.HTML
+        if photo_path and photo_path != "NOIMG" and os.path.exists(photo_path):
+            try:
+                with open(photo_path, "rb") as f:
+                    await context.bot.send_photo(
+                        chat_id=chat_id, photo=f, caption=caption,
+                        reply_markup=InlineKeyboardMarkup(keyboard), parse_mode=ParseMode.HTML
+                    )
+                await context.bot.delete_message(chat_id=chat_id, message_id=message_id)
+            except Exception as e:
+                await context.bot.edit_message_text(
+                    f"⚠️ YouTube search done but couldn't send image: {e}",
+                    chat_id=chat_id, message_id=message_id
                 )
-            await context.bot.delete_message(chat_id=chat_id, message_id=message_id)
-        except Exception as e:
+        else:
             await context.bot.edit_message_text(
-                f"⚠️ YouTube search done but couldn't send image: {e}",
-                chat_id=chat_id, message_id=message_id
+                _truncate(caption),
+                chat_id=chat_id, message_id=message_id,
+                reply_markup=InlineKeyboardMarkup(keyboard), parse_mode=ParseMode.HTML
             )
     else:
         text = _truncate(str(result))
@@ -265,6 +280,78 @@ async def _send_whatsapp_approval(update: Update, context, contact: str, body: s
         reply_markup=InlineKeyboardMarkup(keyboard),
         parse_mode=ParseMode.HTML
     )
+
+
+async def _send_email_approval(update: Update, context, task: dict):
+    """Create a real Gmail Draft, pop up a preview on top in Opera, screenshot it, and ask Approve/Reject/Edit."""
+    import google_workspace as gw
+    import browser_bridge as bb
+
+    to = (task.get("command") or task.get("target_path") or "").strip()
+    subject = (task.get("file_name") or task.get("summary") or "Message from Aria").strip()
+    body = (task.get("file_content") or "").strip()
+
+    if not body:
+        email_pending[update.effective_user.id] = {"to": to, "subject": subject, "body": ""}
+        await update.message.reply_text(
+            f"✉️ What should I write to <code>{html.escape(to)}</code>? Tell me the topic or exact message~",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    draft = await asyncio.get_running_loop().run_in_executor(None, gw.create_draft, to, subject, body)
+    if not draft.get("ok"):
+        await update.message.reply_text(f"⚠️ {draft.get('note') or 'Could not create Gmail draft.'}")
+        return
+
+    draft_id = draft.get("draft_id", "")
+    typo_hint = draft.get("typo_hint", "")
+    preview_path = gw.render_draft_preview_html(to, subject, body, typo_hint=typo_hint)
+    preview_url = preview_path.as_uri()
+    shot_res = await asyncio.get_running_loop().run_in_executor(None, bb.open_draft_on_top, preview_url)
+
+    task_id = str(uuid.uuid4())[:8]
+    pending_approvals[task_id] = {
+        "action": "send_email",
+        "command": to,
+        "file_name": subject,
+        "file_content": body,
+        "_draft_id": draft_id,
+        "summary": f"Send email to {to}: {subject}",
+        "risk_level": "HIGH",
+    }
+
+    warn_line = f"\n⚠️ <b>Check address:</b> {html.escape(typo_hint)}" if typo_hint else ""
+    status_label = "preview opened on screen — not yet sent" if draft.get("local_only") else "saved & opened on screen"
+    caption = (
+        f"✉️ <b>Gmail Draft Ready</b> ({status_label}){warn_line}\n\n"
+        f"• <b>To:</b> <code>{html.escape(to)}</code>\n"
+        f"• <b>Subject:</b> {html.escape(subject)}\n\n"
+        f"{html.escape(body[:550])}\n\n"
+        f"Send it, edit, or cancel?"
+    )
+    keyboard = [[
+        InlineKeyboardButton("✅ Approve & Send", callback_data=f"app_{task_id}"),
+        InlineKeyboardButton("✏️ Edit", callback_data=f"emedit_{task_id}"),
+        InlineKeyboardButton("❌ Reject", callback_data=f"rej_{task_id}"),
+    ]]
+
+    shot = shot_res.get("screenshot") if isinstance(shot_res, dict) else None
+    if shot and os.path.exists(shot):
+        with open(shot, "rb") as f:
+            await context.bot.send_photo(
+                chat_id=update.effective_chat.id,
+                photo=f,
+                caption=_truncate(caption, 1000),
+                reply_markup=InlineKeyboardMarkup(keyboard),
+                parse_mode=ParseMode.HTML,
+            )
+    else:
+        await update.message.reply_text(
+            _truncate(caption),
+            reply_markup=InlineKeyboardMarkup(keyboard),
+            parse_mode=ParseMode.HTML,
+        )
 
 
 async def _send_media_player(context, chat_id: int, label: str):
@@ -322,8 +409,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         logging.warning(f"[Remote Startup] Laptop alert exception: {e}")
 
-    current_mode = memory.get_fact("active_model_mode") or "CLOUD"
-    active_model = memory.get_fact("active_llm_model") or "gemini-2.5-flash"
+    current_mode = memory.get_fact("active_model_mode") or "LOCAL"
+    active_model = memory.get_fact("active_llm_model") or "qwen3:4b"
     user_name    = memory.get_fact("user_name") or "there"
 
     host = diag_stats.get("hostname", "Laptop")
@@ -387,7 +474,7 @@ async def set_model(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     args = context.args
     if not args:
-        current = memory.get_fact("active_llm_model") or "gemini-2.5-flash"
+        current = memory.get_fact("active_llm_model") or "qwen3:4b"
         await update.message.reply_text(f"Current model: {current}\nUse /model <model_name> to change it.")
         return
     
@@ -465,6 +552,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "zip ", "compress", "list ", "search ", "play ", "volume", "mute",
         "whatsapp", "send ", "screenshot", "minimize", "clean", "janitor",
         "voice", "talk to", "remember", "remind", "switch to", "change to",
+        "tab", "youtube", "yt", "google", "browser", "button", "note", "todo",
         "?",  # Questions are almost never coding tasks
     ]
     has_coding_trigger = any(keyword in lower_text for keyword in trigger_keywords)
@@ -524,6 +612,28 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 state["follow_ups"] += 1
                 await update.message.reply_text(f"🤖 {next_q}")
             return
+
+    # Email draft edit multi-turn check
+    if user_id in email_pending:
+        ep = email_pending.pop(user_id)
+        if lower_text in ["cancel", "no cancel", "stop", "abort"]:
+            await update.message.reply_text("🛑 Gmail draft cancelled.")
+            return
+        # If user provides a replacement email address inline, use it; otherwise treat text as update instructions/body.
+        mail_m = re.search(r"[\w.+-]+@[\w-]+\.[\w.-]+", user_text)
+        if mail_m and "@" in user_text and len(user_text.split()) <= 5:
+            ep["to"] = mail_m.group(0)
+        elif not ep.get("body"):
+            ep["body"] = user_text
+        else:
+            ep["body"] = user_text
+        await _send_email_approval(update, context, {
+            "command": ep["to"],
+            "file_name": ep["subject"],
+            "file_content": ep["body"],
+            "summary": f"Send email to {ep['to']}",
+        })
+        return
 
     # WhatsApp multi-turn checks
     if user_id in whatsapp_pending:
@@ -666,7 +776,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         # 1. Model Switching
         if intent.get("is_model_switch"):
-            new_mode = intent.get("target_mode", "CLOUD")
+            new_mode = intent.get("target_mode", "LOCAL")
             memory.set_fact("active_model_mode", new_mode)
             desc = "💻 <i>All reasoning running locally via Ollama.</i>" if new_mode == "LOCAL" else "☁️ <i>All reasoning using Cloud API.</i>"
             if new_mode == "OPENROUTER":
@@ -689,11 +799,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         tasks      = intent.get("tasks") or []
 
         if is_chat or not tasks:
-            print(f"[Trace] Entered fallback branch. is_chat={is_chat}, len(tasks)={len(tasks)}")
+            logging.warning("[Fallback] is_chat=%s len(tasks)=%d raw=%r", is_chat, len(tasks), intent)
             final_reply = chat_reply
             if not final_reply:
-                final_reply = "Didn't catch that, say it again?" if not is_chat else "yeah?"
-            print(f"[Trace] final_reply resolved to: {final_reply}")
+                final_reply = "Didn't catch that — rephrase it?" if not is_chat else "yeah?"
 
             if "whatsapp" in lower_text and ("what" in final_reply.lower() or "message" in final_reply.lower() or "?" in final_reply):
                 wa_llm_match = re.search(r"to\s+([a-zA-Z0-9\s_-]+)\?", final_reply, re.IGNORECASE)
@@ -763,7 +872,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         placeholder_consumed = True
                     else:
                         await context.bot.send_message(chat_id=update.effective_chat.id, text=str(result))
-                elif action in ("play_spotify", "play_youtube"):
+                elif action in ("play_spotify", "play_youtube") and not str(result).startswith("⚠️"):
                     if not placeholder_consumed:
                         await _send_result(context, update.effective_chat.id, placeholder_msg.message_id, str(result))
                         placeholder_consumed = True
@@ -788,6 +897,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         for task in high_risk_tasks:
             action  = task.get("action", "unknown")
+            if action == "send_email":
+                await _send_email_approval(update, context, task)
+                continue
             summary = task.get("summary", "Executing task")
             target  = (
                 task.get("target_path") or task.get("folder_name") or
@@ -867,51 +979,23 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         
         if yt_cmd == "scroll":
-            result = await asyncio.get_running_loop().run_in_executor(
-                None, execute_tool, {"action": "youtube_scroll"}
-            )
+            def _yt_scroll():
+                import browser_bridge as bb
+                from tool_executor import _format_yt_picker
+                res = bb.scroll_tab("down", tab_hint="youtube", screenshot=True)
+                return _format_yt_picker(res, "scroll")
+            result = await asyncio.get_running_loop().run_in_executor(None, _yt_scroll)
         else:
-            def yt_click_macro(num: int):
-                import pyautogui, time as _t, ctypes
-                from tool_executor import youtube_picker_targets
-                old_fs = pyautogui.FAILSAFE
-                pyautogui.FAILSAFE = False
-                try:
-                    w, h = pyautogui.size()
-                    def foreach_window(hwnd, lParam):
-                        length = ctypes.windll.user32.GetWindowTextLengthW(hwnd)
-                        if length > 0:
-                            buff = ctypes.create_unicode_buffer(length + 1)
-                            ctypes.windll.user32.GetWindowTextW(hwnd, buff, length + 1)
-                            if "youtube" in buff.value.lower():
-                                ctypes.windll.user32.ShowWindow(hwnd, 3)
-                                ctypes.windll.user32.SetForegroundWindow(hwnd)
-                                return False
-                        return True
-                    EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int))
-                    ctypes.windll.user32.EnumWindows(EnumWindowsProc(foreach_window), 0)
-                    _t.sleep(0.3)
-                    
-                    if num in youtube_picker_targets:
+            def _yt_click(num: int):
+                import browser_bridge as bb
+                res = bb.click_target(num, tab_hint="youtube")
+                if not res.get("ok"):
+                    return f"⚠️ {res.get('note') or f'Could not play video #{num}.'}"
+                return res.get("note") or f"▶️ Playing video #{num}."
+            result = await asyncio.get_running_loop().run_in_executor(None, _yt_click, int(yt_cmd))
 
-                        x, y = youtube_picker_targets[num]
-                    else:
-                        x = int(w * 0.4)
-                        y = int(h * (0.35 + (num - 1) * 0.22))
-                        
-                    pyautogui.moveTo(x, y, duration=0.4)
-                    pyautogui.click()
-                    return f"▶️ Playing video #{num}."
-                finally:
-                    pyautogui.FAILSAFE = old_fs
-
-            num = int(yt_cmd)
-            result = await asyncio.get_running_loop().run_in_executor(
-                None, yt_click_macro, num
-            )
-        
         await _send_result(context, update.effective_chat.id, placeholder_msg.message_id, result)
-        if yt_cmd != "scroll":
+        if yt_cmd != "scroll" and not str(result).startswith("⚠️"):
             await _send_media_player(context, update.effective_chat.id, str(result))
         return
 
@@ -920,6 +1004,27 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     data = query.data
+
+    if data.startswith("emedit_"):
+        actual_task_id = data[len("emedit_"):]
+        task = pending_approvals.pop(actual_task_id, None)
+        if task:
+            if task.get("_draft_id"):
+                import google_workspace as gw
+                await asyncio.get_running_loop().run_in_executor(None, gw.delete_draft, task["_draft_id"])
+            email_pending[user_id] = {
+                "to": task.get("command", ""),
+                "subject": task.get("file_name", ""),
+                "body": task.get("file_content", ""),
+            }
+            await query.message.reply_text(
+                f"✏️ <b>Editing Gmail draft</b> to <code>{html.escape(task.get('command', ''))}</code>.\n"
+                f"Send the corrected email address OR the new message body (or type <code>cancel</code>).",
+                parse_mode=ParseMode.HTML,
+            )
+        else:
+            await query.message.reply_text("⚠️ Draft expired or already processed.")
+        return
 
     if data.startswith("waedit_"):
         actual_task_id = data[len("waedit_"):]
@@ -993,6 +1098,19 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     summary = task.get("summary", "Executing task")
 
     if action_type == "app":
+        if action == "send_email":
+            import google_workspace as gw
+            if task.get("_draft_id"):
+                result = await asyncio.get_running_loop().run_in_executor(None, gw.send_draft, task["_draft_id"])
+            else:
+                result = await asyncio.get_running_loop().run_in_executor(
+                    None, gw.send_email, task.get("command", ""), task.get("file_name", ""), task.get("file_content", "")
+                )
+            memory.log_audit(user_id, action, risk, summary, "APPROVED_EXECUTED", str(result))
+            memory.add_message(user_id, "assistant", str(result))
+            await query.message.reply_text(_truncate(str(result)))
+            pending_approvals.pop(task_id, None)
+            return
         await query.edit_message_text(
             f"🚀 <b>Approved!</b> Executing <code>{summary}</code>...",
             parse_mode=ParseMode.HTML
@@ -1049,7 +1167,12 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     else:
         memory.log_audit(user_id, action, risk, summary, "USER_REJECTED", None)
-        if action == "whatsapp_message":
+        if action == "send_email":
+            if task.get("_draft_id"):
+                import google_workspace as gw
+                await asyncio.get_running_loop().run_in_executor(None, gw.delete_draft, task["_draft_id"])
+            await query.message.reply_text("🛑 <b>Gmail draft rejected & deleted.</b>", parse_mode=ParseMode.HTML)
+        elif action == "whatsapp_message":
             contact = task.get("_wa_contact") or task.get("command", "")
             whatsapp_pending[user_id] = {
                 "contact": contact, "body": None, "state": "awaiting_correction"
@@ -1072,8 +1195,8 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     import os
-    mode    = memory.get_fact("active_model_mode") or "CLOUD"
-    model   = memory.get_fact("active_llm_model") or "gemini-2.5-flash"
+    mode    = memory.get_fact("active_model_mode") or "LOCAL"
+    model   = memory.get_fact("active_llm_model") or "qwen3:4b"
     user_nm = memory.get_fact("user_name") or "(not set)"
 
     # Check Ollama reachability
@@ -1181,7 +1304,7 @@ async def cmd_switch(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     args = context.args
     if not args:
-        current = memory.get_fact("active_model_mode") or "CLOUD"
+        current = memory.get_fact("active_model_mode") or "LOCAL"
         await update.message.reply_text(
             f"Current engine: <code>{current}</code>\n\n"
             f"Usage: <code>/switch cloud</code> | <code>/switch local</code> | "
@@ -1330,6 +1453,18 @@ if __name__ == "__main__":
         sys.exit(1)
     if not ALLOWED_USER_ID:
         logging.critical("MY_TELEGRAM_USER_ID is not set — bot will reject ALL messages!")
+
+    # Single-instance guard so two daemons never double-poll the same Telegram bot token.
+    import socket
+    _instance_lock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+        _instance_lock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    try:
+        _instance_lock.bind(("127.0.0.1", 47291))
+    except OSError:
+        logging.error("Another Aria main_daemon.py instance is already running (lock port 47291 busy). Exiting.")
+        print("Aria daemon is already running — exiting duplicate instance.")
+        sys.exit(0)
 
     builder = ApplicationBuilder().token(BOT_TOKEN)
     local_api = os.getenv("TELEGRAM_LOCAL_SERVER") or os.getenv("TELEGRAM_LOCAL_API_URL")

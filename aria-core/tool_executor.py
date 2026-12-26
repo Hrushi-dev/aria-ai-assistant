@@ -22,7 +22,7 @@ import zipfile
 from pathlib import Path
 from dotenv import load_dotenv
 
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parent / ".env")
 
 import winreg
 
@@ -757,114 +757,98 @@ def gui_type(text: str, delay: float = 0.05) -> str:
 # ─── YouTube visual picker ───────────────────────────────────────────────────
 
 youtube_picker_targets = {}
+youtube_last_videos: list[dict] = []
+
+
+def _format_yt_picker(res: dict, query: str) -> str:
+    global youtube_last_videos
+    videos = res.get("videos") or []
+    if videos:
+        youtube_last_videos = videos
+    if not res.get("ok"):
+        note = res.get("note") or f"YouTube action failed for '{query}'."
+        if videos:
+            titles = "\n".join(f"{i}. {v.get('title') or v.get('text') or '(untitled)'}" for i, v in enumerate(videos[:5], 1))
+            return f"YTPICKER:NOIMG|{query}|{titles}\n\n{note}"
+        return f"⚠️ {note}"
+    shot = res.get("screenshot") or ""
+    titles = "\n".join(
+        f"{i}. {v.get('title') or v.get('text') or ''}"
+        for i, v in enumerate(videos[:5], 1)
+        if (v.get("title") or v.get("text"))
+    )
+    if shot and os.path.exists(shot):
+        return f"YTPICKER:{shot}|{query}|{titles}" if titles else f"YTPICKER:{shot}|{query}"
+    if titles:
+        note = f"\n\nℹ️ {res['note']}" if res.get("note") else ""
+        return f"YTPICKER:NOIMG|{query}|{titles}{note}"
+    return res.get("note") or f"▶️ YouTube results ready for '{query}'."
+
+
+def _format_browser_elements(res: dict, limit: int = 25) -> str:
+    if not res.get("ok"):
+        return f"⚠️ {res.get('note') or 'Could not scan browser elements.'}"
+    elems = res.get("elements") or []
+    if not elems:
+        return res.get("note") or "No clickable elements found on that tab."
+    lines = []
+    for e in elems[:limit]:
+        eid = e.get("id", "?")
+        role = e.get("role") or "el"
+        text = (e.get("text") or e.get("href") or "").strip().replace("\n", " ")[:70]
+        if text:
+            lines.append(f"{eid}. [{role}] {text}")
+    header = f"🔎 Interactive elements ({res.get('mode', 'browser')}):"
+    note = f"\n\nℹ️ {res['note']}" if res.get("note") else ""
+    return header + "\n" + "\n".join(lines) + note
+
+
+_ORDINAL_WORDS = {
+    "first": 1, "1st": 1, "one": 1,
+    "second": 2, "2nd": 2, "two": 2,
+    "third": 3, "3rd": 3, "three": 3,
+    "fourth": 4, "4th": 4, "four": 4,
+    "fifth": 5, "5th": 5, "five": 5,
+}
+
+
+def _parse_click_target(raw) -> str | int:
+    s = str(raw if raw is not None else "").strip()
+    if s.isdigit():
+        return int(s)
+    low = re.sub(r"^(?:the\s+)", "", s.lower()).strip()
+    m = re.match(r"^(?:#)?(\d+)(?:st|nd|rd|th)?(?:\s+(?:link|result|video|vid|item|one|paper))?$", low, re.I)
+    if m:
+        return int(m.group(1))
+    first_tok = low.split()[0] if low else ""
+    if first_tok in _ORDINAL_WORDS and (len(low.split()) == 1 or any(w in low for w in ("link", "result", "video", "vid", "item", "one", "hit", "paper"))):
+        return _ORDINAL_WORDS[first_tok]
+    return s
+
 
 def youtube_visual_search(query: str) -> str:
-    global youtube_picker_targets
-    youtube_picker_targets.clear()
-    if not query.strip():
-        webbrowser.open("https://www.youtube.com")
-        return "▶️ Opened YouTube homepage."
-
-    encoded = urllib.parse.quote(query.strip())
-    url = f"https://www.youtube.com/results?search_query={encoded}"
-    webbrowser.open(url)
-    time.sleep(3.0)
-    
-    verify = _verify_gui_state(f"YouTube search results page for '{query}' is fully loaded and visible.")
-    if not verify.get("approved"):
-        return f"⚠️ YouTube verification failed: {verify.get('reason')} Hint: {verify.get('next_action_hint')}"
-
-    shot_dir = DEFAULT_DUMP_DIR
-    shot_dir.mkdir(parents=True, exist_ok=True)
-    shot_path = shot_dir / "yt_results.png"
-
-    try:
-        from PIL import ImageGrab, ImageDraw, ImageFont
-        img = ImageGrab.grab(all_screens=False)
-        w, h = img.size
-        
-        offset = 0
-        try:
-            import pytesseract
-            top_crop = img.crop((0, 0, w, int(h * 0.4)))
-            text = pytesseract.image_to_string(top_crop).lower()
-            if "sponsored" in text or "ad" in text.split():
-                offset = 120
-        except Exception:
-            pass
-            
-        draw = ImageDraw.Draw(img)
-        try:
-            font = ImageFont.truetype("arial.ttf", 60)
-        except Exception:
-            font = ImageFont.load_default()
-            
-        for i in range(1, 4):
-            x = int(w * 0.4)
-            y = int(h * (0.35 + (i - 1) * 0.22))
-            if i == 1 and offset > 0:
-                y += offset
-                
-            youtube_picker_targets[i] = (x, y)
-            r = 35
-            draw.ellipse((x-r, y-r, x+r, y+r), fill="red", outline="white", width=3)
-            draw.text((x-15, y-25), str(i), fill="white", font=font)
-            
-        img.save(str(shot_path), "PNG")
-    except Exception:
-        try:
-            import pyautogui
-            img = pyautogui.screenshot()
-            img.save(str(shot_path))
-        except Exception as e:
-            return f"▶️ Searched YouTube for '{query}' but screenshot failed: {e}"
-
-    return f"YTPICKER:{shot_path}|{query}"
+    import browser_bridge as bb
+    if not (query or "").strip():
+        res = bb.open_url("https://www.youtube.com", new_tab=True, background=True, tab_hint="youtube")
+        if not res.get("ok"):
+            return f"⚠️ {res.get('note') or 'Could not open YouTube.'}"
+        return f"▶️ Opened YouTube ({res.get('mode', 'browser')})."
+    res = bb.search_youtube(query.strip(), background=True)
+    return _format_yt_picker(res, query.strip())
 
 
-def browser_scroll_and_screenshot() -> str:
-    global youtube_picker_targets
-    shot_dir  = DEFAULT_DUMP_DIR
-    shot_dir.mkdir(parents=True, exist_ok=True)
-    shot_path = shot_dir / "yt_results.png"
-
-    try:
-        import pyautogui
-        old_fs = pyautogui.FAILSAFE
-        pyautogui.FAILSAFE = False
-        try:
-            w, h = pyautogui.size()
-            pyautogui.moveTo(w // 2, h // 2, duration=0.2)
-            pyautogui.click()
-            time.sleep(0.3)
-            pyautogui.scroll(-750)
-            time.sleep(1.0)
-
-            from PIL import ImageGrab, ImageDraw, ImageFont
-            img = ImageGrab.grab(all_screens=False)
-            w, h = img.size
-            draw = ImageDraw.Draw(img)
-            try:
-                font = ImageFont.truetype("arial.ttf", 60)
-            except Exception:
-                font = ImageFont.load_default()
-
-            youtube_picker_targets.clear()
-            for i in range(1, 4):
-                x = int(w * 0.4)
-                y = int(h * (0.35 + (i - 1) * 0.22))
-                youtube_picker_targets[i] = (x, y)
-                r = 35
-                draw.ellipse((x-r, y-r, x+r, y+r), fill="red", outline="white", width=3)
-                draw.text((x-15, y-25), str(i), fill="white", font=font)
-
-            img.save(str(shot_path), "PNG")
-        finally:
-            pyautogui.FAILSAFE = old_fs
-    except Exception as e:
-        return f"⚠️ Scroll failed: {e}"
-
-    return f"YTPICKER:{shot_path}|scroll"
+def browser_scroll_and_screenshot(direction: str = "down", tab_hint: str = "youtube") -> str:
+    import browser_bridge as bb
+    res = bb.scroll_tab(direction, tab_hint=tab_hint, screenshot=True)
+    hint_low = (tab_hint or "").strip().lower()
+    if "youtube" in hint_low or hint_low == "yt" or res.get("videos"):
+        return _format_yt_picker(res, "scroll")
+    if not res.get("ok"):
+        return f"⚠️ {res.get('note') or 'Scroll failed.'}"
+    shot = res.get("screenshot") or ""
+    if shot and os.path.exists(shot):
+        return f"SCREENSHOT:{shot}"
+    return res.get("note") or f"↕️ Scrolled {direction}."
 
 
 
@@ -899,17 +883,122 @@ ACTION_ALIASES: dict[str, str] = {
     "search_youtube":       "play_youtube",
     "minimize_window":      "minimize_app",
     "minimize_tab":         "minimize_app",
+    "new_tab":              "browser_new_tab",
+    "open_url":             "browser_new_tab",
+    "browser_close_tab":    "close_tab",
+    "browser_close":        "close_tab",
+    "scan_buttons":         "browser_scan",
+    "click_element":        "browser_click",
+    "scroll_page":          "browser_scroll",
+    "screenshot_tab":       "capture_tab",
+    "download":             "download_file",
+    "download_pdf":         "download_file",
+    "save_pdf":             "download_file",
+    "save_file":            "download_file",
+    "type_text":            "browser_type",
+    "fill_input":           "browser_type",
+    "enter_text":           "browser_type",
+    "input_text":           "browser_type",
+    "google_search":        "web_search",
     "sleep_pc":             "system_power",
     "shutdown_pc":          "system_power",
-    "check_tokens":         "token_quota"
+    "check_tokens":         "token_quota",
+    "email_send":           "send_email",
+    "list_emails":          "read_emails",
+    "check_emails":         "read_emails",
+    "calendar_list":        "list_calendar_events",
+    "calendar_create":      "create_calendar_event",
+    "calendar_delete":      "delete_calendar_event",
 }
 
 
 # ─── Main action dispatcher ──────────────────────────────────────────────────
 
+_CANONICAL_ACTIONS = frozenset({
+    "create_file_folder", "delete_folder", "delete_file", "close_window", "open_app",
+    "minimize_app", "minimize_all", "play_youtube", "play_spotify", "web_search",
+    "browser_new_tab", "close_tab", "browser_scan", "browser_click", "browser_scroll",
+    "capture_tab", "download_file", "browser_type", "take_screenshot", "list_files", "list_windows", "set_memory_trigger",
+    "volume_control", "create_zip", "convert_to_pdf", "gui_click", "gui_type",
+    "whatsapp_message", "media_control", "dev_task", "cert_workflow", "list_projects",
+    "janitor_clean", "start_voice_assistant", "stop_voice_assistant", "sync_obsidian",
+    "search_obsidian", "read_obsidian_note", "add_todo", "list_todos", "complete_todo",
+    "remove_todo", "add_reminder", "list_reminders", "dismiss_reminder", "save_note",
+    "show_profile", "send_email", "read_emails", "list_calendar_events",
+    "create_calendar_event", "delete_calendar_event", "system_power", "token_quota",
+})
+_CANONICAL_BY_TOKENS = {frozenset(c.split("_")): c for c in _CANONICAL_ACTIONS}
+
+
+def _normalize_action(raw_action: str | None) -> str | None:
+    if not raw_action:
+        return raw_action
+    a = re.sub(r"[\s\-]+", "_", raw_action.strip().lower())
+    if a in _CANONICAL_ACTIONS:
+        return a
+    if a in ACTION_ALIASES:
+        return ACTION_ALIASES[a]
+    # Order-insensitive token match fixes any swapped pair (e.g. search_web <-> web_search, tab_close <-> close_tab).
+    toks = frozenset(t for t in a.split("_") if t)
+    if toks in _CANONICAL_BY_TOKENS:
+        return _CANONICAL_BY_TOKENS[toks]
+    # General verb/noun family normalization so slight LLM wording drift never dead-ends.
+    if ("mail" in a or "inbox" in a) and "whatsapp" not in a:
+        if any(v in a for v in ("send", "compose", "write", "draft")):
+            return "send_email"
+        if any(v in a for v in ("check", "read", "list", "get", "fetch", "show", "new", "unread")):
+            return "read_emails"
+    if "calendar" in a or "event" in a or "schedule" in a:
+        if any(v in a for v in ("delete", "remove", "cancel")):
+            return "delete_calendar_event"
+        if any(v in a for v in ("create", "add", "book", "new", "set")):
+            return "create_calendar_event"
+        if any(v in a for v in ("list", "check", "get", "show", "read", "upcoming", "view")):
+            return "list_calendar_events"
+    if "search" in a or "lookup" in a or "look_up" in a or "find" in a:
+        if any(v in a for v in ("youtube", "yt", "video", "song", "music")):
+            return "play_youtube"
+        if "spotify" in a:
+            return "play_spotify"
+        if "obsidian" in a or "note" in a:
+            return "search_obsidian"
+        if any(v in a for v in ("web", "google", "internet", "online", "bing", "duckduckgo", "paper", "browser")):
+            return "web_search"
+    if "tab" in a:
+        if any(v in a for v in ("close", "kill", "shut")):
+            return "close_tab"
+        if any(v in a for v in ("new", "open", "fresh", "create")):
+            return "browser_new_tab"
+        if any(v in a for v in ("snap", "shot", "screen", "capture", "see")):
+            return "capture_tab"
+        if any(v in a for v in ("scan", "button", "element", "list")):
+            return "browser_scan"
+    if any(v in a for v in ("screenshot", "screen_shot", "capture_screen", "take_snap")):
+        return "take_screenshot"
+    if "scroll" in a:
+        return "browser_scroll"
+    if any(v in a for v in ("download", "dowload", "save_pdf", "save_page", "save_current")):
+        return "download_file"
+    if not a.startswith("gui_") and any(v in a for v in ("browser_type", "type_in", "type_into", "type_text", "fill_", "enter_text", "input_text", "write_in")):
+        return "browser_type"
+    if not a.startswith("gui_") and (
+        any(v in a for v in ("open_link", "open_result", "select_link", "follow_link", "click_link", "click_result"))
+        or (any(v in a for v in ("open_", "select_", "follow_")) and any(n in a for n in ("link", "result", "hit", "paper", "video")))
+        or ("click" in a or "press_" in a or a.startswith("tap_"))
+    ):
+        return "browser_click"
+    if "volume" in a or a.startswith("vol_"):
+        return "volume_control"
+    if a in {"open_link", "navigate", "goto_url", "browse_url", "open_website", "visit_url"}:
+        return "browser_new_tab"
+    if a in {"google", "web_lookup", "internet_search", "browse_search"}:
+        return "web_search"
+    return a
+
+
 def execute_tool(intent: dict) -> str:
     raw_action   = intent.get("action")
-    action       = ACTION_ALIASES.get(raw_action, raw_action) 
+    action       = _normalize_action(raw_action) 
     target_str   = intent.get("target_path")
     folder_name  = intent.get("folder_name")
     file_name    = intent.get("file_name")
@@ -974,7 +1063,14 @@ def execute_tool(intent: dict) -> str:
             return close_window_or_tab(command or target_str or "")
 
         elif action == "minimize_app":
-            return minimize_window_or_tab(command or target_str or "")
+            import browser_bridge as bb
+            target = (command or target_str or "").strip()
+            if not target:
+                return "⚠️ Please specify which window or app to minimize (or say 'minimize all')."
+            res = bb.minimize_target(target)
+            if not res.get("ok"):
+                return f"⚠️ {res.get('note') or f'Could not minimize {target!r}.'}"
+            return res.get("note") or f"🔽 Minimized '{target}'."
 
         elif action == "system_power":
             return handle_system_power(command or target_str or "")
@@ -989,10 +1085,11 @@ def execute_tool(intent: dict) -> str:
             return f"📊 **Token Quota Status**\n\n• Consumed: {tokens:,}\n• Estimated Limit: {limit:,} (Daily)\n• Estimated Remaining: {pct:.1f}% ({left:,} tokens left)"
 
         elif action == "minimize_all":
-            import pyautogui
-            pyautogui.hotkey("win", "d")
-            time.sleep(0.5)
-            return "🖥️ Desktop minimized."
+            import browser_bridge as bb
+            res = bb.minimize_target("all")
+            if not res.get("ok"):
+                return f"⚠️ {res.get('note') or 'Could not minimize all windows.'}"
+            return res.get("note") or "🖥️ Desktop minimized."
 
         elif action == "open_app":
             return launch_app_or_protocol(command or target_str or "")
@@ -1000,65 +1097,117 @@ def execute_tool(intent: dict) -> str:
         elif action == "play_youtube":
             raw = (command or "").strip()
             clean_query = re.sub(
-                r"^(play_youtube|open\s+youtube|play\s+youtube|play|search\s+for|search)\s*",
+                r"^(?:play_youtube|open\s+youtube|play\s+youtube|play|search\s+for|search)(?:\s+|$)",
                 "", raw, flags=re.IGNORECASE
             ).strip()
-            if not clean_query or clean_query.lower() in ["youtube", "play_youtube", ""]:
-                webbrowser.open("https://www.youtube.com")
-                return "▶️ Opened YouTube in your browser."
+            if clean_query.lower() in ("youtube", "play_youtube"):
+                clean_query = ""
             return youtube_visual_search(clean_query)
 
         elif action == "youtube_visual_search":
             return youtube_visual_search(command or "")
 
         elif action == "youtube_scroll":
-            return browser_scroll_and_screenshot()
+            return browser_scroll_and_screenshot("down", tab_hint="youtube")
 
         elif action == "youtube_click":
-            num = int(command or 1)
-            import pyautogui, ctypes
-            old_fs = pyautogui.FAILSAFE
-            pyautogui.FAILSAFE = False
-            try:
-                w, h = pyautogui.size()
-                def foreach_window(hwnd, lParam):
-                    length = ctypes.windll.user32.GetWindowTextLengthW(hwnd)
-                    if length > 0:
-                        buff = ctypes.create_unicode_buffer(length + 1)
-                        ctypes.windll.user32.GetWindowTextW(hwnd, buff, length + 1)
-                        if "youtube" in buff.value.lower():
-                            ctypes.windll.user32.ShowWindow(hwnd, 3)
-                            ctypes.windll.user32.SetForegroundWindow(hwnd)
-                            return False
-                    return True
-                EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int))
-                ctypes.windll.user32.EnumWindows(EnumWindowsProc(foreach_window), 0)
-                import time as _t
-                _t.sleep(0.3)
-                
-                global youtube_picker_targets
-                if num in youtube_picker_targets:
-                    x, y = youtube_picker_targets[num]
-                else:
-                    x = int(w * 0.4)
-                    y = int(h * (0.35 + (num - 1) * 0.22))
-                    
-                pyautogui.moveTo(x, y, duration=0.4)
-                pyautogui.click()
-                return f"▶️ Playing video #{num}."
-            finally:
-                pyautogui.FAILSAFE = old_fs
+            import browser_bridge as bb
+            target = _parse_click_target(command if command is not None else 1)
+            res = bb.click_target(target, tab_hint="youtube")
+            if not res.get("ok"):
+                return f"⚠️ {res.get('note') or f'Could not click YouTube target {target!r}.'}"
+            return res.get("note") or f"▶️ Playing video #{target}."
 
+        elif action == "browser_new_tab":
+            import browser_bridge as bb
+            url = (command or target_str or "about:blank").strip() or "about:blank"
+            res = bb.new_tab(url, background=True)
+            if not res.get("ok"):
+                return f"⚠️ {res.get('note') or 'Could not open a new tab.'}"
+            return res.get("note") or f"🆕 Opened new tab ({res.get('mode', 'browser')}): {url}"
+
+        elif action == "close_tab":
+            import browser_bridge as bb
+            tab_hint = (command or target_str or "").strip()
+            if tab_hint.lower() in {"that", "this", "it", "current", "the tab", "tab", "active"}:
+                tab_hint = ""
+            res = bb.close_tab(tab_hint)
+            if not res.get("ok"):
+                return f"⚠️ {res.get('note') or 'Could not close tab.'}"
+            return res.get("note") or f"🗂️ Closed tab{f' ({tab_hint})' if tab_hint else ''}."
+
+        elif action == "browser_scan":
+            import browser_bridge as bb
+            tab_hint = (command or target_str or "").strip()
+            res = bb.scan_elements(tab_hint=tab_hint, limit=40)
+            return _format_browser_elements(res)
+
+        elif action == "browser_click":
+            import browser_bridge as bb
+            target = _parse_click_target(command)
+            if target == "":
+                return "⚠️ Please specify which button, link, or number to click."
+            tab_hint = (target_str or "").strip()
+            res = bb.click_target(target, tab_hint=tab_hint)
+            if not res.get("ok"):
+                return f"⚠️ {res.get('note') or f'Could not click {target!r}.'}"
+            return res.get("note") or f"🖱️ Clicked '{target}'."
+
+        elif action == "browser_scroll":
+            direction = "up" if "up" in (command or "").lower() else "down"
+            tab_hint = (target_str or "").strip()
+            return browser_scroll_and_screenshot(direction, tab_hint=tab_hint)
+
+        elif action == "capture_tab":
+            import browser_bridge as bb
+            tab_hint = (command or target_str or "").strip()
+            res = bb.capture_tab(tab_hint=tab_hint, annotate=False)
+            if not res.get("ok"):
+                return f"⚠️ {res.get('note') or f'Could not capture tab {tab_hint!r}.'}"
+            shot = res.get("screenshot") or ""
+            if shot and os.path.exists(shot):
+                return f"SCREENSHOT:{shot}"
+            return res.get("note") or "⚠️ Tab captured but no screenshot file was returned."
+
+        elif action == "download_file":
+            import browser_bridge as bb
+            tab_hint = (target_str or "").strip()
+            target_hint = (command or file_name or "").strip()
+            res = bb.download_current(tab_hint=tab_hint, target_hint=target_hint)
+            if not res.get("ok"):
+                return f"⚠️ {res.get('note') or 'Could not download anything from this tab.'}"
+            return res.get("note") or "⬇️ Downloaded."
+
+        elif action == "browser_type":
+            import browser_bridge as bb
+            text = (file_content or command or "").strip()
+            if not text:
+                return "⚠️ Please specify what text to type."
+            field_hint = (file_name or "").strip()
+            submit = str(folder_name or "").strip().lower() in {"submit", "enter", "true", "1", "yes"}
+            tab_hint = (target_str or "").strip()
+            res = bb.type_in_page(text=text, field_hint=field_hint, submit=submit, tab_hint=tab_hint, screenshot=True)
+            if not res.get("ok"):
+                return f"⚠️ {res.get('note') or 'Could not type into that box.'}"
+            shot = res.get("screenshot") or ""
+            if shot and os.path.exists(shot):
+                return f"SCREENSHOT:{shot}"
+            return res.get("note") or f"⌨️ Typed '{text[:60]}'."
 
         elif action == "play_spotify":
             return play_spotify_with_autoplay(command or "")
 
         elif action == "web_search":
-            query = command or target_str or ""
-            if "amazon" in query.lower():
-                webbrowser.open(f"https://www.amazon.in/s?k={urllib.parse.quote(query)}")
-            else:
-                webbrowser.open(f"https://www.google.com/search?q={urllib.parse.quote(query)}")
+            import browser_bridge as bb
+            query = (command or target_str or "").strip()
+            if not query:
+                return "⚠️ Please specify what to search for."
+            res = bb.search_google(query, background=True)
+            if not res.get("ok"):
+                return f"⚠️ {res.get('note') or f'Search failed for {query!r}.'}"
+            shot = res.get("screenshot") or ""
+            if shot and os.path.exists(shot):
+                return f"SCREENSHOT:{shot}"
             try:
                 from duckduckgo_search import DDGS
                 with DDGS() as ddgs:
@@ -1066,12 +1215,11 @@ def execute_tool(intent: dict) -> str:
                         f"🔹 **{r['title']}**\n{r['body']}\n🔗 {r['href']}"
                         for r in ddgs.text(query, max_results=3)
                     ]
-                return (
-                    f"🌐 Search results for '{query}':\n\n" + "\n\n".join(results)
-                    if results else f"🌐 Opened search results in browser for '{query}'."
-                )
+                if results:
+                    return f"🌐 Search results for '{query}':\n\n" + "\n\n".join(results)
             except Exception:
-                return f"🌐 Search opened in browser for: '{query}'"
+                pass
+            return res.get("note") or f"🌐 Opened Google search for '{query}'."
 
         elif action == "take_screenshot":
             return take_desktop_screenshot()
@@ -1229,6 +1377,30 @@ def execute_tool(intent: dict) -> str:
                     pyautogui.press('enter')
                     
                 return f"✅ WhatsApp message blind-sent to '{contact}'."
+
+        elif action == "send_email":
+            import google_workspace as gw
+            return gw.send_email(command or target_str or "", file_name or intent.get("summary") or "", file_content)
+
+        elif action == "read_emails":
+            import google_workspace as gw
+            return gw.list_emails(command or "", max_results=5)
+
+        elif action == "list_calendar_events":
+            import google_workspace as gw
+            days = 7
+            m = re.search(r"\d+", str(command or ""))
+            if m:
+                days = int(m.group())
+            return gw.list_events(max_results=10, days=days)
+
+        elif action == "create_calendar_event":
+            import google_workspace as gw
+            return gw.create_event(command or intent.get("summary") or "", folder_name or "", target_str or "", file_content)
+
+        elif action == "delete_calendar_event":
+            import google_workspace as gw
+            return gw.delete_event(command or target_str or "")
 
         elif action == "media_control":
             cmd_lower = (command or "toggle").lower()
@@ -1487,8 +1659,8 @@ def execute_tool(intent: dict) -> str:
             import memory_store as om
             facts = om.get_all_facts()
             name = facts.get("user_name", "User")
-            mode = facts.get("active_model_mode", "CLOUD")
-            model = facts.get("active_llm_model", "gemini-2.5-flash")
+            mode = facts.get("active_model_mode", "LOCAL")
+            model = facts.get("active_llm_model", "qwen3:4b")
             vault = str(om.get_vault_path())
             lines = [
                 f"👤 **Personal Assistant Profile (Obsidian):**\n",
@@ -1550,6 +1722,34 @@ def execute_tool(intent: dict) -> str:
                 return f"📄 **Note: `{note_name}`**\n\n{content}"
             except Exception as e:
                 return f"❌ Failed to read note from Obsidian: {e}"
+
+        # ── Desktop Control (UI Automation + Win32) & Streaming Pilot Mode ─────
+        elif action in ("desktop_elements", "desktop_click", "desktop_point", "desktop_type", "desktop_keys"):
+            import json as _json
+            import desktop_control as _dc
+            dc_args = {k: v for k, v in intent.items() if k != "action" and not k.startswith("_")}
+            res = _dc.run(action, dc_args)
+            if isinstance(res, dict):
+                if res.get("confirm"):
+                    return f"CONFIRM:{_json.dumps(res, ensure_ascii=False)}"
+                return _json.dumps(res, ensure_ascii=False)
+            return str(res)
+
+        elif action in ("pilot_run", "pilot"):
+            import pilot_mode as _pm
+            request_text = (
+                intent.get("command")
+                or intent.get("said")
+                or intent.get("request")
+                or intent.get("summary")
+                or ""
+            ).strip()
+            if not request_text:
+                return "⚠️ Please tell me what you want Pilot mode to do."
+            return _pm.run_collect(
+                request_text,
+                engine_override=intent.get("engine"),
+            )
 
         return f"Action '{action}' recognized but has no execution handler."
 

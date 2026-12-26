@@ -1,9 +1,15 @@
 import os
 import json
 import requests
+from pathlib import Path
 from dotenv import load_dotenv
 
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parent / ".env")
+
+
+def _is_thinking_model(model: str) -> bool:
+    m = (model or "").lower()
+    return any(tag in m for tag in ("qwen3", "gemma4"))
 
 
 class ClientResponse:
@@ -14,7 +20,7 @@ class ClientResponse:
 
 
 class GeminiClient:
-    def __init__(self, api_key: str, model: str = "gemini-2.5-flash"):
+    def __init__(self, api_key: str, model: str = "gemini-3.5-flash-lite"):
         self.api_key = api_key
         self.model = model
 
@@ -86,7 +92,7 @@ class OpenRouterClient:
             "Content-Type": "application/json"
         }
 
-        messages = history or []
+        messages = list(history or [])
         messages.append({"role": "user", "content": prompt})
 
         payload = {
@@ -123,7 +129,7 @@ class GroqClient:
             "Content-Type": "application/json"
         }
 
-        messages = history or []
+        messages = list(history or [])
         messages.append({"role": "user", "content": prompt})
 
         payload = {
@@ -149,12 +155,13 @@ class GroqClient:
 
 
 class OllamaClient:
-    def __init__(self, model: str = "qwen2.5:7b"):
+    def __init__(self, model: str = "qwen3:4b", think: bool | None = None):
         self.model = model
+        self.think = think
 
     def generate(self, prompt: str, history: list = None, image_path: str = None) -> ClientResponse:
         url_chat = "http://localhost:11434/api/chat"
-        messages = history or []
+        messages = list(history or [])
         messages.append({"role": "user", "content": prompt})
 
         payload = {
@@ -166,6 +173,9 @@ class OllamaClient:
                 "temperature": 0.0
             }
         }
+        think_val = self.think if self.think is not None else (False if _is_thinking_model(self.model) else None)
+        if think_val is not None:
+            payload["think"] = think_val
 
         try:
             resp = requests.post(url_chat, json=payload, timeout=45.0)
